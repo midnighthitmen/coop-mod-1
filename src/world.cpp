@@ -3,6 +3,7 @@
 #include <mutex>
 #include <deque>
 #include <map>
+#include <cstdio>
 #include "world.h"
 #include "engine.h"
 #include "script.h"
@@ -18,7 +19,7 @@ constexpr float kUnrealToRad = 2 * kPi / 65536.0f;
 struct Fields {
     bool ok = false;
     void *actor, *controller, *pawn, *playerController;
-    int pawnOff, locOff, rotOff, velOff, eyeOff, fovOff;
+    int pawnOff, locOff, rotOff, velOff, eyeOff, fovOff, physOff, baseOff;
     BoolProp crouched, killMove, frozen;
 };
 static Fields F;
@@ -33,12 +34,14 @@ static bool InitFields() {
     F.rotOff = EnginePropertyOffset(F.actor, "Rotation");
     F.velOff = EnginePropertyOffset(F.actor, "Velocity");
     F.eyeOff = EnginePropertyOffset(F.pawn, "EyeHeight");
+    F.physOff = EnginePropertyOffset(F.actor, "Physics");
+    F.baseOff = EnginePropertyOffset(F.actor, "Base");
     F.fovOff = EnginePropertyOffset(F.playerController, "FOVAngle");
     if (F.fovOff <= 0) F.fovOff = EnginePropertyOffset(F.playerController, "DesiredFOV");
     F.crouched = EngineBoolProperty(F.pawn, "bIsCrouched");
     F.killMove = EngineBoolProperty(F.playerController, "bKillMove");
     F.frozen = EngineBoolProperty(F.playerController, "bFrozen");
-    F.ok = F.pawnOff > 0 && F.locOff > 0 && F.rotOff > 0 && F.velOff > 0;
+    F.ok = F.pawnOff > 0 && F.locOff > 0 && F.rotOff > 0 && F.velOff > 0 && F.physOff > 0 && F.baseOff > 0;
     Log("World: fields %s (eye %d, fov %d, crouch %d, killMove %d, frozen %d)", F.ok ? "ready" : "MISSING",
         F.eyeOff, F.fovOff, F.crouched.ok(), F.killMove.ok(), F.frozen.ok());
     return F.ok;
@@ -115,7 +118,7 @@ static void ApplyGather(void* pc, void* pawn, const GatherMsg& g, int slot) {
             float ang = hostYaw + (slotAngle[slot] + k * 45.0f) * kPi / 180.0f;
             Vec3 at{ g.loc.x + cosf(ang) * dist, g.loc.y + sinf(ang) * dist, g.loc.z + 10 };
             if (TryPlace(pawn, g.loc, at)) {
-                Log("World: moved to my spawn spot (%.1f m from the host, %d deg off my usual side)", dist / 52.5f, k * 45);
+                Log("World: moved to my spawn spot (%.1f m from the host, %d deg off my usual side)", dist / 75.0f, k * 45);
                 return;
             }
         }
@@ -179,14 +182,29 @@ void WorldTick() {
         Rot3 view = Rd<Rot3>(pc, F.rotOff);
         me.viewPitch = (int16_t)(view.pitch & 0xFFFF);
         me.viewYaw = (uint16_t)(view.yaw & 0xFFFF);
-        control = !EngineReadBool(pc, F.killMove) && !EngineReadBool(pc, F.frozen);
+        // In control = movement not locked, and the game isn't moving the body itself. During scripted scenes
+        // (e.g. the plane-crash intro) the body has no physics (PHYS_None) or follows a path (PHYS_Interpolating),
+        // or "walks" with nothing under it before the scene starts.
+        uint8_t phys = Rd<uint8_t>(pawn, F.physOff);
+        bool hasBase = Rd<uint32_t>(pawn, F.baseOff) != 0;
+        bool scripted = phys == 0 || phys == 9 || (phys == 2 && !hasBase);
+        control = !scripted && !EngineReadBool(pc, F.killMove) && !EngineReadBool(pc, F.frozen);
         me.flags = STATE_IN_LEVEL | (control ? STATE_HAS_CONTROL : 0) | (EngineReadBool(pawn, F.crouched) ? STATE_CROUCHED : 0);
     }
     SessionPublishLocal(me);
 
     // ---- gathering ----
-    if (control && !s_hadControl) { s_controlSince = now; Log("World: player has control in %s", s_level.c_str()); }
+    if (control && !s_hadControl) { s_controlSince = now; Log("World: player has control in %s at (%.0f, %.0f, %.0f)", s_level.c_str(), me.loc.x, me.loc.y, me.loc.z); }
+    if (!control && s_hadControl && pawn) Log("World: player lost control (cutscene or movement locked)");
     bool settled = control && now - s_controlSince > 1500;   // had control for 1.5 s (cutscene really over)
+    static bool loggedSettled = false;
+    if (!settled) loggedSettled = false;
+    else if (!loggedSettled) {
+        loggedSettled = true;
+        static int chOff = EnginePropertyOffset(F.actor, "CollisionHeight"), crOff = EnginePropertyOffset(F.actor, "CollisionRadius");
+        Log("World: settled - a host would send 'gather' now, at (%.0f, %.0f, %.0f); body half-height %.0f, radius %.0f, eye %.0f",
+            me.loc.x, me.loc.y, me.loc.z, Rd<float>(pawn, chOff), Rd<float>(pawn, crOff), Rd<float>(pawn, F.eyeOff));
+    }
     if (SessionActive() && SessionLocalSlot() == 0 && pawn) {
         static bool sentForThisControl = false;
         if (!control) sentForThisControl = false;
@@ -204,6 +222,7 @@ void WorldTick() {
         s_hasPendingGather = false;
     }
     s_hadControl = control;
+
 
     // ---- echo test: send myself through the packet encoder, play it back 1 s later, 1.5 m to the side ----
     if (s_echo) {

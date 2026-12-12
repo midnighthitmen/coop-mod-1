@@ -94,7 +94,7 @@ static void DrawNameTags() {
     for (auto& t : tags) {
         float dx = t.head.x - cam.loc.x, dy = t.head.y - cam.loc.y, dz = t.head.z - cam.loc.z;
         float x = dx * rx + dy * ry + dz * rz, y = dx * ux + dy * uy + dz * uz, z = dx * fx + dy * fy + dz * fz;
-        float meters = sqrtf(dx * dx + dy * dy + dz * dz) / 52.5f;   // Unreal units: ~52.5 per metre
+        float meters = sqrtf(dx * dx + dy * dy + dz * dz) / 75.0f;   // BioShock: the player is 136 units tall (~1.8 m), so ~75 units per metre
         char label[96];
         snprintf(label, sizeof(label), "%s  %.0f m", t.name.c_str(), meters);
         ImVec2 ts = ImGui::CalcTextSize(label);
