@@ -1,6 +1,8 @@
 #include <windows.h>
 #include <mutex>
 #include <atomic>
+#include <deque>
+#include <map>
 #include <cstring>
 #include <cstdlib>
 #include <cstdio>
@@ -89,8 +91,10 @@ static std::vector<TravelMsg> s_travelsIn;
 static std::vector<ScriptMsg> s_scriptsIn;
 static std::vector<ItemMsg> s_itemsIn;
 static std::atomic<int> s_localSlot{ 0 };
+static std::map<uint64_t, int> s_slots;   // every player's slot (0 = host, then lobby order)
 static std::atomic<bool> s_active{ false };
-struct Outgoing { bool toHostOnly; std::vector<unsigned char> bytes; };
+struct Outgoing { bool toHostOnly; std::vector<unsigned char> bytes; bool unreliable = false; };
+static std::deque<std::vector<unsigned char>> s_enemyIn;   // enemy packets for the game thread (checked again there)
 static std::vector<Outgoing> s_outQueue;   // game thread -> sent by SessionTick (which owns the player list)
 static DWORD s_lastStateSend = 0;
 static bool s_regather = false;
@@ -364,6 +368,18 @@ static void ReadPackets(SteamApi* s) {
         }
         if (h->type == PKT_SYNC_REQ && s_isHost && size == sizeof(PktHeader)) { SyncOnRequest(from); continue; }
         if ((h->type == PKT_FILE_BEGIN || h->type == PKT_FILE_CHUNK) && !s_isHost && p->isHost) { SyncOnPacket(from, buf, size); continue; }
+        if (h->type == PKT_ENEMY_INFO || h->type == PKT_ENEMY_STATE || h->type == PKT_ENEMY_HIT) {
+            // enemy info/state only from the host; hits only to the host. Content is checked by the game-thread code.
+            bool ok = (h->type == PKT_ENEMY_HIT) ? (s_isHost && !p->isHost) : (!s_isHost && p->isHost);
+            if (!ok || size > 4096) continue;
+            std::lock_guard<std::mutex> l(s_gmx);
+            if (h->type == PKT_ENEMY_STATE) {   // only the newest position update matters
+                for (auto it = s_enemyIn.begin(); it != s_enemyIn.end();)
+                    if (it->size() > 5 && (*it)[5] == PKT_ENEMY_STATE) it = s_enemyIn.erase(it); else ++it;
+            }
+            if (s_enemyIn.size() < 256) s_enemyIn.emplace_back((const unsigned char*)buf, (const unsigned char*)buf + size);
+            continue;
+        }
         if (h->type == PKT_ITEM) {
             ItemMsg m;
             if (!DecodeItem(buf, size, m)) continue;
@@ -522,7 +538,7 @@ void SessionLeave() {
     s_isHost = false;
     s_waitingForPassword = false;
     s_players.clear();
-    { std::lock_guard<std::mutex> l(s_gmx); s_remotes.clear(); s_gathersIn.clear(); s_travelsIn.clear(); s_scriptsIn.clear(); s_itemsIn.clear(); s_outQueue.clear(); }
+    { std::lock_guard<std::mutex> l(s_gmx); s_remotes.clear(); s_gathersIn.clear(); s_travelsIn.clear(); s_scriptsIn.clear(); s_itemsIn.clear(); s_outQueue.clear(); s_enemyIn.clear(); }
     SyncReset();
     SetStatus(SessionState::Offline, "Not in a co-op session");
 }
@@ -578,12 +594,27 @@ void SessionPublishLocal(const PlayerState& st) {
 
 std::vector<RemotePlayer> SessionRemotes() {
     std::lock_guard<std::mutex> l(s_gmx);
-    return s_remotes;
+    std::vector<RemotePlayer> out = s_remotes;
+    for (auto& r : out) { auto it = s_slots.find(r.steamId); r.slot = it != s_slots.end() ? it->second : -1; }
+    return out;
 }
 
-static void Queue(bool toHostOnly, const void* data, size_t size) {
+static void Queue(bool toHostOnly, const void* data, size_t size, bool unreliable = false) {
     std::lock_guard<std::mutex> l(s_gmx);
-    if (s_outQueue.size() < 64) s_outQueue.push_back({ toHostOnly, std::vector<unsigned char>((const unsigned char*)data, (const unsigned char*)data + size) });
+    if (s_outQueue.size() < 256) s_outQueue.push_back({ toHostOnly, std::vector<unsigned char>((const unsigned char*)data, (const unsigned char*)data + size), unreliable });
+}
+
+void SessionSendEnemy(const void* data, size_t size, bool unreliable) {
+    if (!s_active || size < sizeof(PktHeader)) return;
+    Queue(s_localSlot != 0, data, size, unreliable);   // clients -> host (hits); host -> everyone (info/state)
+}
+
+bool SessionPopEnemy(std::vector<unsigned char>& out) {
+    std::lock_guard<std::mutex> l(s_gmx);
+    if (s_enemyIn.empty()) return false;
+    out.swap(s_enemyIn.front());
+    s_enemyIn.pop_front();
+    return true;
 }
 
 void SessionSendGather(const GatherMsg& g) {
@@ -648,7 +679,7 @@ static void FlushOutgoing(SteamApi* s) {
         for (auto& p : s_players) {
             if (p.isLocal || (!p.welcomed && !p.isHost)) continue;
             if (o.toHostOnly && !p.isHost) continue;
-            SendTo(s, p.steamId, o.bytes.data(), (uint32_t)o.bytes.size(), kSendReliable);
+            SendTo(s, p.steamId, o.bytes.data(), (uint32_t)o.bytes.size(), o.unreliable ? kSendUnreliable : kSendReliable);
         }
 }
 
@@ -668,11 +699,13 @@ bool SessionActive() { return s_active.load(); }
 static void UpdateSharedFlags() {
     // host = 0, then the others in lobby order (the same order on every PC)
     int slot = 0, n = 1;
+    std::map<uint64_t, int> slots;
     for (auto& p : s_players) {
-        if (p.isHost) continue;
-        if (p.isLocal) { slot = n; break; }
-        ++n;
+        if (p.isHost) { slots[p.steamId] = 0; continue; }
+        if (p.isLocal) slot = n;
+        slots[p.steamId] = n++;
     }
     s_localSlot = slot;
+    { std::lock_guard<std::mutex> l(s_gmx); s_slots.swap(slots); }
     s_active = (s_state == SessionState::InLobby);
 }

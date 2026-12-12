@@ -2,10 +2,12 @@
 // What co-op players send each other. Numbers only; every message has a fixed size and is checked on arrival.
 #include <cstdint>
 #include <cstring>
+#include <string>
+#include <vector>
 #include "ghost.h"
 
 constexpr uint32_t kMagic = 0x4F435342; // "BSCO"
-constexpr uint8_t kProto = 3;           // bump when any message changes
+constexpr uint8_t kProto = 4;           // bump when any message changes
 
 enum : uint8_t {
     PKT_PING = 1, PKT_PONG = 2, PKT_HELLO = 3, PKT_WELCOME = 4, PKT_REJECT = 5,
@@ -16,7 +18,10 @@ enum : uint8_t {
     PKT_FILE_BEGIN = 10,// host -> client: a save file follows
     PKT_FILE_CHUNK = 11,
     PKT_SCRIPT = 12,
-    PKT_ITEM = 13,      // a player picked up a quest item / audio diary: everyone gets one    // a level script (scripted sequence) a player set off: run it for everyone    // level change: client -> host ("I triggered a level change"), host -> everyone ("go here")
+    PKT_ITEM = 13,      // a player picked up a quest item / audio diary: everyone gets one
+    PKT_ENEMY_INFO = 14,  // host -> everyone: what one enemy is (class, label); repeated now and then
+    PKT_ENEMY_STATE = 15, // host -> everyone: where the enemies are, health, alive (5 times a second)
+    PKT_ENEMY_HIT = 16,   // client -> host: I hurt / killed this enemy in my game
 };
 
 enum : uint8_t {
@@ -189,3 +194,93 @@ inline bool DecodeItem(const void* buf, uint32_t size, ItemMsg& out) {
     out = p.m;
     return true;
 }
+
+// ---- enemies: the host's game owns them; other games keep copies in step ----
+#pragma pack(push, 1)
+struct EnemyInfo {
+    uint16_t id = 0;          // the host's number for this enemy (per level)
+    char level[32] = {};
+    char package[32] = {};    // its class, e.g. ShockAI / SpawnedRangedAggressorPistol (archetype classes live in levels)
+    char cls[64] = {};
+    char label[64] = {};      // designer label (scripts find story enemies by it); unlabelled ones carry their class name
+};
+struct PktEnemyInfo { PktHeader h; EnemyInfo m; };
+
+enum : uint8_t { ENEMY_ALIVE = 1, ENEMY_FIGHTING = 2 };
+struct EnemyEntry {
+    uint16_t id = 0;
+    uint8_t flags = 0;
+    uint8_t reserved = 0;
+    float health = 0;
+    Vec3 loc;
+    uint16_t yaw = 0;
+    uint16_t targetSlot = 0xFFFF;   // which player it's attacking (0 = host, 1..3 clients), 0xFFFF = nobody/other
+};
+constexpr int kMaxEnemiesPerPacket = 40;   // 40 x 24 bytes + header stays under Steam's 1200-byte unreliable packet
+struct PktEnemyStateHdr { PktHeader h; char level[32]; uint32_t seq; uint8_t count; };
+
+struct EnemyHit {
+    char level[32] = {};
+    uint16_t id = 0;
+    uint8_t killed = 0;       // 0 = I hurt it, 1 = it died in my game, 2 = it noticed me (attack me in your game too)
+    uint8_t slot = 0;         // the sender's player slot
+    float damage = 0;
+};
+struct PktEnemyHit { PktHeader h; EnemyHit m; };
+#pragma pack(pop)
+
+inline bool FloatsSane(const float* f, int n) { for (int i = 0; i < n; ++i) if (!(f[i] > -1e7f && f[i] < 1e7f)) return false; return true; }
+inline bool PackageSafe(const char* s, int maxLen) {   // like IdentSafe, also allows '.' for nested packages
+    int n = 0;
+    for (; s[n]; ++n) {
+        char c = s[n];
+        if (n >= maxLen || !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.')) return false;
+    }
+    return n > 0;
+}
+
+inline PktEnemyInfo EncodeEnemyInfo(const EnemyInfo& m) { PktEnemyInfo p; p.h = { kMagic, kProto, PKT_ENEMY_INFO }; p.m = m; return p; }
+inline bool DecodeEnemyInfo(const void* buf, uint32_t size, EnemyInfo& out) {
+    if (size != sizeof(PktEnemyInfo)) return false;
+    PktEnemyInfo p; memcpy(&p, buf, sizeof(p));
+    if (p.h.magic != kMagic || p.h.proto != kProto || p.h.type != PKT_ENEMY_INFO) return false;
+    p.m.level[31] = 0; p.m.package[31] = 0; p.m.cls[63] = 0; p.m.label[63] = 0;
+    if (!IdentSafe(p.m.level, 31) || !PackageSafe(p.m.package, 31) || !IdentSafe(p.m.cls, 63) || !IdentSafe(p.m.label, 63)) return false;
+    out = p.m;
+    return true;
+}
+
+inline std::vector<unsigned char> EncodeEnemyState(const char* level, uint32_t seq, const EnemyEntry* e, int count) {
+    if (count > kMaxEnemiesPerPacket) count = kMaxEnemiesPerPacket;
+    PktEnemyStateHdr h{}; h.h = { kMagic, kProto, PKT_ENEMY_STATE };
+    strncpy(h.level, level, sizeof(h.level) - 1); h.seq = seq; h.count = (uint8_t)count;
+    std::vector<unsigned char> out(sizeof(h) + count * sizeof(EnemyEntry));
+    memcpy(out.data(), &h, sizeof(h));
+    if (count) memcpy(out.data() + sizeof(h), e, count * sizeof(EnemyEntry));
+    return out;
+}
+inline bool DecodeEnemyState(const void* buf, uint32_t size, std::string& level, uint32_t& seq, std::vector<EnemyEntry>& out) {
+    if (size < sizeof(PktEnemyStateHdr)) return false;
+    PktEnemyStateHdr h; memcpy(&h, buf, sizeof(h));
+    if (h.h.magic != kMagic || h.h.proto != kProto || h.h.type != PKT_ENEMY_STATE) return false;
+    if (h.count > kMaxEnemiesPerPacket || size != sizeof(h) + h.count * sizeof(EnemyEntry)) return false;
+    h.level[31] = 0;
+    if (!IdentSafe(h.level, 31)) return false;
+    out.resize(h.count);
+    if (h.count) memcpy(out.data(), (const unsigned char*)buf + sizeof(h), h.count * sizeof(EnemyEntry));
+    for (auto& e : out) if (!FloatsSane(&e.loc.x, 3) || !FloatsSane(&e.health, 1)) return false;
+    level = h.level; seq = h.seq;
+    return true;
+}
+
+inline PktEnemyHit EncodeEnemyHit(const EnemyHit& m) { PktEnemyHit p; p.h = { kMagic, kProto, PKT_ENEMY_HIT }; p.m = m; return p; }
+inline bool DecodeEnemyHit(const void* buf, uint32_t size, EnemyHit& out) {
+    if (size != sizeof(PktEnemyHit)) return false;
+    PktEnemyHit p; memcpy(&p, buf, sizeof(p));
+    if (p.h.magic != kMagic || p.h.proto != kProto || p.h.type != PKT_ENEMY_HIT) return false;
+    p.m.level[31] = 0;
+    if (!IdentSafe(p.m.level, 31) || !(p.m.damage >= 0 && p.m.damage < 100000) || p.m.killed > 2 || p.m.slot < 1 || p.m.slot > 3) return false;
+    out = p.m;
+    return true;
+}
+static_assert(sizeof(EnemyEntry) == 24 && sizeof(PktEnemyStateHdr) + kMaxEnemiesPerPacket * sizeof(EnemyEntry) <= 1200, "enemy state packet too big");

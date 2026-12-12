@@ -12,6 +12,7 @@
 #include "session.h"
 #include "protocol.h"
 #include "log.h"
+#include "enemies.h"
 
 constexpr uint64_t kEchoId = 1;                 // fake Steam id for the echo test player
 constexpr float kPi = 3.14159265f;
@@ -322,6 +323,7 @@ void WorldTick() {
     void* pawn = pc ? (void*)(uintptr_t)Rd<uint32_t>(pc, F.pawnOff) : nullptr;
     if (pc && !s_level.empty()) TravelTick(pc, s_level);
     JoinTick(s_level, !s_travelSeen.empty());
+    EnemiesTick(pc, s_level);
     { ScriptMsg sm; while (SessionPopScript(sm)) ApplyRemoteScript(pc, pawn, sm); }
     if (pawn && s_hadControl) { ItemMsg im; while (SessionPopItem(im)) GiveItem(im); }
 
@@ -605,6 +607,7 @@ static void OnScriptStarted(void* script) {
 }
 
 bool WorldOnProcessEvent(void* obj, void* func, void* parms) {
+    if (EnemiesOnProcessEvent(obj, func, parms)) return true;
     if (!SR.ok) { static DWORD last = 0; if (GetTickCount() - last > 2000) { last = GetTickCount(); InitScriptRefs(); } if (!SR.ok) return false; }
     if (func == SR.beginState) { OnScriptStarted(obj); return false; }
     static void* pickupFn = nullptr; static bool pickupInit = false;

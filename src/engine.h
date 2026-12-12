@@ -47,3 +47,5 @@ struct BoolProp { int offset = -1; uint32_t mask = 0; bool ok() const { return o
 BoolProp EngineBoolProperty(void* cls, const char* prop);
 bool EngineReadBool(void* obj, const BoolProp& b);
 std::string EngineLevelName(void* obj);   // the map an object lives in, e.g. "0-Lighthouse" (top package name)
+void* EngineSuperClass(void* cls);
+void* EngineObjectOuter(void* obj);

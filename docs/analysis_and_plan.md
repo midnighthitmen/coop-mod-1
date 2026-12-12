@@ -135,6 +135,30 @@ Little Sisters and scripted sequences will need one-by-one work.
 - 2026-12-11: GitHub repo set up (public: research/ is git-ignored and must never be pushed). User decided features above.
 - 2026-12-11: Step 1 built: dinput8.dll proxy + D3D11 overlay ("mod loaded", Steam name, fps, F8 hide). Log: Build/Final/coop/coop.log. install.bat / uninstall.bat.
 - 2026-12-11: Step 1 confirmed working by user (D3D11, 2560x1440). Step 2 built (v0.2.0): F10 co-op menu, friends-only Steam lobby (max 4), invites via Steam overlay + "+connect_lobby", rich-presence Join Game, mod-version check, P2P ping. Menu key moved off F8 (BioShock QuickSave).
+- 2026-12-12: v0.3-v0.9 (see git log for detail): lobby finder/passwords; engine access (GObjects/GNames/ProcessEvent
+  hook, game-thread pump also from the DirectInput hooks); animated stand-in bodies (Engine.SkeletalDecoration + a
+  level's splicer mesh, ~75 Unreal units per metre); "has control" = not bKillMove/bFrozen and Physics not 0/9 (the
+  plane-crash intro is PHYS_None); level follow via LevelInfo.ServerTravel / NextURL; join = host SAVEGAMESCRIPTED
+  CoopSync -> sent over Steam -> client LOADGAME; host saves copied to everyone (backups first); Scripting.Script
+  sequences shared by label (ExecuteScript BeginState, executeFromExec, repeats blocked); quest items / audio diaries
+  shared via a borrowed ActionGiveItemsToPlayer.
+- 2026-12-12: v0.10.0 enemy sync (src/enemies.cpp). Findings: BioShock spawns most enemies through
+  ShockAI.SpawningManager (ecology: SpawnInitialAIs + random repopulation), as generated archetype classes in package
+  ShockAIClasses (e.g. SpawnedRangedAggressorPistol, super ShockAI.RangedAggressorPistol). A fresh level start is
+  deterministic (same AIs, same object slots, same spots); later repopulation is random -> host authority.
+  Health: ShockPawn.GetHealth(); TakeScriptedDamage(DamageType 36 STIMULUS_Scripted, amount) works (other types via
+  that function do nothing); OnDamaged/OnKilled are events (seen in ProcessEvent; match by function name, subclasses
+  override them). Copying an enemy: SpawningManager.SpawnScriptedAI(class, SpawnLocationLabel = my pawn's label,
+  ..., bForceSpawn) then SetLocation. Targets: ShockAI.IsEnemy (native) says no for a splicer with its AI off, but
+  ScriptedAttackTarget(pawn) works on it; the order can lapse after ~20 s when far away (host repeats it).
+  Stand-in targets = invisible, invincible splicers with DisableAI() and no blocking, following each other player;
+  destroyed on their own PreLevelSave event (called per actor before every save) so they never end up in a save
+  (tested: save + load -> no stray splicer). Messages: ENEMY_INFO (reliable), ENEMY_STATE (5 Hz, unreliable,
+  <=40 per packet), ENEMY_HIT (client -> host: hurt / killed / noticed me). Tested on one PC with dev record/playback
+  (!enemyrec on|off, !enemyplay, !fakeplayer, !hurt, !watch): linking, copying, health/death sync, hit report,
+  host ordering a splicer at a stand-in, client copy attacking its own player. Not shared yet: turrets, cameras,
+  alarm bots; enemy brains still run in each game. Next: test with two PCs; then consider host-driven movement
+  during fights if positions drift too much.
 
 ## Linux (Bazzite)
 The game runs through Proton. A proxy DLL works there too with the Steam launch option

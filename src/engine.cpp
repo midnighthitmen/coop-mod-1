@@ -466,3 +466,6 @@ void EngineStartScan() {
 bool EngineReady() { return s_ready; }
 const EngineLayout& Engine() { return L; }
 const char* EngineStatus() { return s_status; }
+
+void* EngineSuperClass(void* cls) { return cls ? (void*)Super((uintptr_t)cls) : nullptr; }
+void* EngineObjectOuter(void* obj) { return obj ? (void*)Outer((uintptr_t)obj) : nullptr; }

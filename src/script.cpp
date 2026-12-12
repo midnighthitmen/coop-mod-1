@@ -10,6 +10,7 @@
 #include "log.h"
 #include "ghost.h"
 #include "world.h"
+#include "enemies.h"
 #include "sync.h"
 
 // UObject::ProcessEvent(UFunction*, void* Parms, void* Result) is slot 3 of UObject's vtable (checked in Ghidra:
@@ -276,6 +277,13 @@ void DevCommandsPoll() {
         }
         if (l == L"!itemclasses") { RunOnGameThread([] { WorldDevItemClasses(); }); continue; }
         if (l == L"!synctest") { SyncDevLoopback(); continue; }
+        if (l == L"!enemyrec on" || l == L"!enemyrec off") { bool on = l == L"!enemyrec on"; RunOnGameThread([on] { EnemiesDevRecord(on); }); continue; }
+        if (l == L"!fakeplayer") { RunOnGameThread([] { EnemiesDevFakePlayer(); }); continue; }
+        if (l == L"!showdummies") { RunOnGameThread([] { EnemiesDevShowDummies(true); }); continue; }
+        if (l == L"!watch") { RunOnGameThread([] { EnemiesDevWatch(); }); continue; }
+        if (l == L"!enemyplay") { RunOnGameThread([] { EnemiesDevPlay(); }); continue; }
+        if (l.rfind(L"!hurt ", 0) == 0) { float a = (float)_wtof(l.c_str() + 6); RunOnGameThread([a] { EnemiesDevHurt(a); }); continue; }
+        if (l.rfind(L"!enemies", 0) == 0) { std::string a(l.begin() + (l.size() > 9 ? 9 : l.size()), l.end()); RunOnGameThread([a] { EnemiesDevList(a.c_str()); }); continue; }
         if (l.rfind(L"!sleep ", 0) == 0) { Sleep(_wtoi(l.c_str() + 7) * 1000); continue; }   // dev: pause between commands
         if (l.rfind(L"!anim ", 0) == 0) {
             std::string a(l.begin() + 6, l.end());

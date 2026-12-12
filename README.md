@@ -28,12 +28,19 @@ Every player runs their own copy of the game world. The mod keeps the worlds tog
   far away are brought along for cutscenes and boss intros.
 - **Pickups:** everyone can pick up every item for themselves. Quest items (keys etc.) and audio diaries that
   one player picks up are given to everyone.
+- **Enemies (new, not yet tested with two PCs):** the host's game decides which enemies exist. Your game
+  copies enemies the host has, removes random extras it spawned itself (only out of sight), and keeps health
+  and deaths the same: damage you deal counts in everyone's game, and an enemy killed by anyone dies for
+  everyone. Enemies go after every player, and everyone sees an enemy fight the same player (you only take
+  damage from enemies attacking you). Calm enemies that wandered off are put back where the host's one is,
+  only while you can't see them.
 - **Saves:** every save the host makes is copied to every player, so anyone can host next time. Before a
   copied save replaces one of your own files, your file is kept in `Build\Final\coop\save_backups`.
 
 ## Known limits (for now)
-- Enemies are separate in each player's world: you each fight your own copy of the enemies, and enemies
-  don't see the other players' stand-in bodies.
+- Each game still runs its own enemy brains: during a fight an enemy can be in a slightly different spot in
+  each player's game. Turrets, cameras and alarm robots aren't shared yet (each player's own turrets shoot
+  only at them).
 - Stand-in bodies use the splicer models each level has loaded; there is no Jack model yet.
 - The co-op menu is an overlay (F10), not part of the game's own menu yet.
 

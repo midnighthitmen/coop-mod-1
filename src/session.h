@@ -65,6 +65,7 @@ struct RemotePlayer {
     PlayerState state;
     unsigned long recvMs = 0;   // GetTickCount() when the last state arrived
     bool isHost = false;
+    int slot = -1;              // 0 = host, 1..3 = the others (same numbers on every PC)
 };
 bool SessionActive();                         // in a session and welcomed
 void SessionPublishLocal(const PlayerState& st);
@@ -79,4 +80,6 @@ void SessionRequestSync();
 void SessionSendScript(const ScriptMsg& m);
 bool SessionPopScript(ScriptMsg& out);
 void SessionSendItem(const ItemMsg& m);
-bool SessionPopItem(ItemMsg& out);                    // client: ask the host for its game (save) to load                       // 0 = host, 1..3 = others
+bool SessionPopItem(ItemMsg& out);
+void SessionSendEnemy(const void* data, size_t size, bool unreliable);   // enemy packets (see protocol.h)
+bool SessionPopEnemy(std::vector<unsigned char>& out);                    // client: ask the host for its game (save) to load                       // 0 = host, 1..3 = others
