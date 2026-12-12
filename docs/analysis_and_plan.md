@@ -115,6 +115,7 @@ Little Sisters and scripted sequences will need one-by-one work.
 - 2026-12-11: Ghidra analysis done; engine class anchors in docs/engine_anchors.md.
 - 2026-12-11: GitHub repo set up (public: research/ is git-ignored and must never be pushed). User decided features above.
 - 2026-12-11: Step 1 built: dinput8.dll proxy + D3D11 overlay ("mod loaded", Steam name, fps, F8 hide). Log: Build/Final/coop/coop.log. install.bat / uninstall.bat.
+- 2026-12-11: Step 1 confirmed working by user (D3D11, 2560x1440). Step 2 built (v0.2.0): F10 co-op menu, friends-only Steam lobby (max 4), invites via Steam overlay + "+connect_lobby", rich-presence Join Game, mod-version check, P2P ping. Menu key moved off F8 (BioShock QuickSave).
 
 ## Linux (Bazzite)
 The game runs through Proton. A proxy DLL works there too with the Steam launch option

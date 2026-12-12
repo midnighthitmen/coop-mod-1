@@ -6,17 +6,22 @@
 #include "backends/imgui_impl_win32.h"
 #include "backends/imgui_impl_dx11.h"
 #include "overlay.h"
+#include "hooks.h"
+#include "input.h"
+#include "session.h"
 #include "steam.h"
 #include "log.h"
 #include "version.h"
+
+// Keys: F10 opens/closes the co-op menu (BioShock doesn't use F10; F8/F9 are its QuickSave/QuickLoad).
+constexpr int kMenuKey = VK_F10;
 
 using FnPresent = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
 static FnPresent s_origPresent = nullptr;
 
 static bool s_ready = false;       // ImGui set up on the game's device
 static bool s_failed = false;      // device isn't D3D11 (e.g. D3D10 mode): overlay stays off
-static bool s_visible = true;
-static bool s_keyWasDown = false;
+static bool s_keyWasDown = false, s_escWasDown = false;
 static ID3D11Device* s_dev = nullptr;
 static ID3D11DeviceContext* s_ctx = nullptr;
 static HWND s_hwnd = nullptr;
@@ -36,25 +41,87 @@ static bool SetupImGui(IDXGISwapChain* sc) {
     io.IniFilename = nullptr;   // don't write imgui.ini into the game folder
     io.LogFilename = nullptr;
     ImGui::StyleColorsDark();
+    ImGuiStyle& st = ImGui::GetStyle();
+    st.WindowRounding = 6; st.FrameRounding = 4;
+    // scale with resolution (designed at 1080p)
+    float scale = d.BufferDesc.Height > 0 ? d.BufferDesc.Height / 1080.0f : 1.0f;
+    if (scale < 1) scale = 1;
+    io.FontGlobalScale = scale;
+    st.ScaleAllSizes(scale);
     ImGui_ImplWin32_Init(s_hwnd);
     ImGui_ImplDX11_Init(s_dev, s_ctx);
+    InputInstallWndProc(s_hwnd);
     Log("Overlay: ready on D3D11, %ux%u, window %p", d.BufferDesc.Width, d.BufferDesc.Height, s_hwnd);
     return true;
 }
 
-static void DrawOverlay() {
+static void DrawStatusBox() {
     ImGui::SetNextWindowPos(ImVec2(12, 12), ImGuiCond_Always);
-    ImGui::SetNextWindowBgAlpha(0.6f);
+    ImGui::SetNextWindowBgAlpha(0.55f);
     ImGuiWindowFlags f = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
                          ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav;
     if (ImGui::Begin("##coop_status", nullptr, f)) {
-        ImGui::TextColored(ImVec4(0.4f, 1.0f, 0.5f, 1.0f), "BioShock Co-op %s - mod loaded", COOP_VERSION);
-        if (SteamReady()) ImGui::Text("Steam: %s", SteamPersonaName());
-        else              ImGui::TextColored(ImVec4(1, 0.6f, 0.3f, 1), "Steam: not ready");
-        ImGui::Text("%.0f fps", ImGui::GetIO().Framerate);
-        ImGui::TextDisabled("F8: hide/show");
+        ImGui::TextColored(ImVec4(0.4f, 1.0f, 0.5f, 1.0f), "BioShock Co-op %s", COOP_VERSION);
+        if (SessionGetState() == SessionState::InLobby) {
+            auto players = SessionPlayers();
+            ImGui::Text("Co-op: %d/%d players", (int)players.size(), kMaxPlayers);
+        }
+        ImGui::TextDisabled("F10: Co-op menu");
     }
     ImGui::End();
+}
+
+static void DrawMenu() {
+    ImGuiIO& io = ImGui::GetIO();
+    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(520 * io.FontGlobalScale, 0), ImGuiCond_Always);
+    bool open = true;
+    if (ImGui::Begin("BioShock Co-op", &open, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove)) {
+        if (!SteamReady()) {
+            ImGui::TextColored(ImVec4(1, 0.6f, 0.3f, 1), "Steam isn't ready yet. Make sure Steam is running and online.");
+        } else {
+            ImGui::Text("You: %s", SteamPersonaName());
+            SessionState st = SessionGetState();
+            ImVec4 col = st == SessionState::Failed ? ImVec4(1, 0.45f, 0.4f, 1) : ImVec4(0.8f, 0.85f, 1, 1);
+            ImGui::TextColored(col, "%s", SessionStatusText());
+            ImGui::Separator();
+
+            float w = ImGui::GetContentRegionAvail().x;
+            if (st == SessionState::InLobby) {
+                if (ImGui::Button("Invite Steam friends", ImVec2(w, 0))) SessionInviteFriends();
+                if (ImGui::Button("Leave session", ImVec2(w, 0))) SessionLeave();
+                ImGui::Spacing();
+                auto players = SessionPlayers();
+                ImGui::Text("Players (%d/%d)", (int)players.size(), kMaxPlayers);
+                if (ImGui::BeginTable("players", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV)) {
+                    ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch);
+                    ImGui::TableSetupColumn("Role", ImGuiTableColumnFlags_WidthFixed);
+                    ImGui::TableSetupColumn("Ping", ImGuiTableColumnFlags_WidthFixed);
+                    for (auto& p : players) {
+                        ImGui::TableNextRow();
+                        ImGui::TableNextColumn(); ImGui::TextUnformatted(p.name.c_str());
+                        ImGui::TableNextColumn(); ImGui::TextUnformatted(p.isHost ? "Host" : "Player");
+                        ImGui::TableNextColumn();
+                        if (p.isLocal) ImGui::TextDisabled("you");
+                        else if (!p.versionOk) ImGui::TextColored(ImVec4(1, 0.45f, 0.4f, 1), "wrong version");
+                        else if (p.pingMs < 0) ImGui::TextDisabled("connecting...");
+                        else ImGui::Text("%d ms", p.pingMs);
+                    }
+                    ImGui::EndTable();
+                }
+            } else if (st == SessionState::Creating || st == SessionState::Joining) {
+                ImGui::TextDisabled("Please wait...");
+                if (ImGui::Button("Cancel", ImVec2(w, 0))) SessionLeave();
+            } else {
+                if (ImGui::Button("Host a co-op game", ImVec2(w, 0))) SessionHost();
+                ImGui::TextWrapped("To join a friend: accept their invite in Steam, or right-click them in your Steam friends list and choose \"Join Game\".");
+            }
+        }
+        ImGui::Spacing();
+        ImGui::TextDisabled("F10 or Esc closes this menu. The game doesn't see your mouse/keys while it's open.");
+    }
+    ImGui::End();
+    if (!open) SetMenuOpen(false);
 }
 
 static HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
@@ -63,19 +130,28 @@ static HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain* sc, UINT sync, UINT
         s_ready = SetupImGui(sc);
         s_failed = !s_ready;
     }
-    bool down = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
-    if (down && !s_keyWasDown && GetForegroundWindow() == s_hwnd) s_visible = !s_visible;
-    s_keyWasDown = down;
+    SessionTick();
 
-    if (s_ready && s_visible && !(flags & DXGI_PRESENT_TEST)) {
+    bool focused = GetForegroundWindow() == s_hwnd;
+    bool down = (GetAsyncKeyState(kMenuKey) & 0x8000) != 0;
+    if (down && !s_keyWasDown && focused) SetMenuOpen(!MenuOpen());
+    s_keyWasDown = down;
+    // Esc closes the menu when it is *released*, so the game never sees it held down and doesn't open its pause menu.
+    bool esc = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
+    if (!esc && s_escWasDown && MenuOpen()) SetMenuOpen(false);
+    s_escWasDown = esc && MenuOpen();
+
+    if (s_ready && !(flags & DXGI_PRESENT_TEST)) {
         ID3D11Texture2D* back = nullptr;
         ID3D11RenderTargetView* rtv = nullptr;
         if (SUCCEEDED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&back)) &&
             SUCCEEDED(s_dev->CreateRenderTargetView(back, nullptr, &rtv))) {
             ImGui_ImplDX11_NewFrame();
             ImGui_ImplWin32_NewFrame();
+            InputFeedImGui();
             ImGui::NewFrame();
-            DrawOverlay();
+            DrawStatusBox();
+            if (MenuOpen()) DrawMenu();
             ImGui::Render();
             // Keep the game's render target binding intact.
             ID3D11RenderTargetView* oldRtv = nullptr; ID3D11DepthStencilView* oldDsv = nullptr;
@@ -124,7 +200,7 @@ static void* FindPresentAddress() {
 bool OverlayInstall() {
     void* present = FindPresentAddress();
     if (!present) return false;
-    if (MH_Initialize() != MH_OK) { Log("Overlay: MinHook init failed"); return false; }
+    if (!HooksInit()) return false;
     if (MH_CreateHook(present, (void*)&HookPresent, (void**)&s_origPresent) != MH_OK ||
         MH_EnableHook(present) != MH_OK) {
         Log("Overlay: could not hook Present");

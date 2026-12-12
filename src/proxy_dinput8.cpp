@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <unknwn.h>
 #include "log.h"
+#include "input.h"
 
 static HMODULE g_real = nullptr;
 
@@ -21,7 +22,9 @@ extern "C" {
 HRESULT WINAPI Proxy_DirectInput8Create(HINSTANCE h, DWORD v, REFIID r, LPVOID* o, LPUNKNOWN u) {
     using F = HRESULT(WINAPI*)(HINSTANCE, DWORD, REFIID, LPVOID*, LPUNKNOWN);
     F f = (F)Real("DirectInput8Create");
-    return f ? f(h, v, r, o, u) : E_FAIL;
+    HRESULT hr = f ? f(h, v, r, o, u) : E_FAIL;
+    if (SUCCEEDED(hr) && o && *o) InputHookDirectInput(*o);
+    return hr;
 }
 HRESULT WINAPI Proxy_DllCanUnloadNow() {
     using F = HRESULT(WINAPI*)();
