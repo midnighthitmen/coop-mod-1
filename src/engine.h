@@ -14,6 +14,12 @@ struct EngineLayout {
     int objName = -1;
     int objClass = -1;
     int objOuter = -1;
+    // reflection (UStruct / UField / UProperty)
+    int structSuper = -1;
+    int structChildren = -1;
+    int fieldNext = -1;
+    int propElementSize = -1;
+    int propOffset = -1;
 };
 
 bool EngineReady();                  // the scan finished and passed its checks
@@ -29,3 +35,9 @@ std::string EngineName(int nameIndex);
 std::string EngineObjectName(void* obj);
 void* EngineObjectClass(void* obj);
 std::string EngineFullName(void* obj);   // "ClassName Outer.Name"
+std::string EnginePath(void* obj);       // "Outer.Name"
+void* EngineFindClass(const char* package, const char* name);
+bool EngineIsA(void* obj, void* cls);
+int EnginePropertyOffset(void* cls, const char* prop);   // searches the class and its parents; -1 if not found
+bool EngineIsInstance(void* obj);        // a live object in the world (not a class/template in a script package)
+bool EngineRead(uintptr_t addr, void* out, size_t n);

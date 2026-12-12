@@ -6,6 +6,7 @@
 #include <algorithm>
 #include "engine.h"
 #include "log.h"
+#include "script.h"
 
 static EngineLayout L;
 static volatile bool s_ready = false;
@@ -165,12 +166,20 @@ static bool FindObjectFields() {
         int score = (ok >= (int)objs.size() * 98 / 100) ? (int)distinct.size() : 0;
         if (score > bestScore) { bestScore = score; L.objName = off; }
     }
-    // Outer: null or another object; most objects have one (packages don't).
-    for (int off = 4; off <= 0x40 && L.objOuter < 0; off += 4) {
+    // Outer: following it ends (null) within a few steps, and the last object is a Package.
+    int bestOuter = 0;
+    for (int off = 4; off <= 0x40; off += 4) {
         if (off == L.objIndex || off == L.objClass || off == L.objName) continue;
-        int isObj = 0, isNull = 0;
-        for (auto o : objs) { uintptr_t v = U32(o + off); if (!v) ++isNull; else if (all.count(v)) ++isObj; }
-        if (isObj + isNull >= (int)objs.size() * 99 / 100 && isObj > (int)objs.size() / 2) L.objOuter = off;
+        int good = 0, hasOuter = 0;
+        for (auto o : objs) {
+            uintptr_t cur = o, next = U32(o + off);
+            if (next) ++hasOuter;
+            int steps = 0;
+            while (next && all.count(next) && steps < 8) { cur = next; next = U32(cur + off); ++steps; }
+            if (next == 0 && cur != o && EngineObjectName(EngineObjectClass((void*)cur)) == "Package") ++good;
+            else if (next == 0 && cur == o && EngineObjectName(EngineObjectClass((void*)o)) == "Package") ++good;
+        }
+        if (good >= (int)objs.size() * 95 / 100 && hasOuter > (int)objs.size() / 2 && good > bestOuter) { bestOuter = good; L.objOuter = off; }
     }
     Log("Engine: UObject fields: Index +0x%X, Name +0x%X, Class +0x%X, Outer +0x%X", L.objIndex, L.objName, L.objClass, L.objOuter);
     return L.objClass >= 0 && L.objName >= 0;
@@ -192,6 +201,155 @@ std::string EngineFullName(void* obj) {
         for (int d = 0; o && d < 8; ++d) { path = EngineObjectName((void*)o) + "." + path; o = U32(o + L.objOuter); }
     }
     return EngineObjectName(EngineObjectClass(obj)) + " " + path;
+}
+
+// ---------------- reflection ----------------
+bool EngineRead(uintptr_t addr, void* out, size_t n) { return ReadRaw(addr, out, n); }
+static uintptr_t Outer(uintptr_t o) { return L.objOuter >= 0 ? U32(o + L.objOuter) : 0; }
+
+std::string EnginePath(void* obj) {
+    if (!obj) return "None";
+    std::string path = EngineObjectName(obj);
+    uintptr_t o = Outer((uintptr_t)obj);
+    for (int d = 0; o && d < 8; ++d) { path = EngineObjectName((void*)o) + "." + path; o = Outer(o); }
+    return path;
+}
+
+void* EngineFindClass(const char* package, const char* name) {
+    for (int i = 0, n = EngineObjectCount(); i < n; ++i) {
+        void* o = EngineObject(i);
+        if (!o || EngineObjectName(o) != name) continue;
+        if (EngineObjectName(EngineObjectClass(o)) != "Class") continue;
+        uintptr_t out = Outer((uintptr_t)o);
+        if (out && EngineObjectName((void*)out) == package) return o;
+    }
+    return nullptr;
+}
+
+static uintptr_t Super(uintptr_t cls) { return L.structSuper >= 0 ? U32(cls + L.structSuper) : 0; }
+
+bool EngineIsA(void* obj, void* cls) {
+    if (!obj || !cls) return false;
+    for (uintptr_t c = (uintptr_t)EngineObjectClass(obj), d = 0; c && d < 32; c = Super(c), ++d)
+        if (c == (uintptr_t)cls) return true;
+    return false;
+}
+
+static uintptr_t TopPackage(uintptr_t o) {
+    uintptr_t top = o;
+    for (int d = 0; d < 10; ++d) { uintptr_t n = Outer(top); if (!n) break; top = n; }
+    return top;
+}
+
+bool EngineIsInstance(void* obj) {
+    if (!obj) return false;
+    void* cls = EngineObjectClass(obj);
+    if (!cls) return false;
+    if (EngineObjectName(obj).rfind("Default__", 0) == 0) return false;
+    return TopPackage((uintptr_t)obj) != TopPackage((uintptr_t)cls);   // lives in a map, not in the class's script package
+}
+
+int EnginePropertyOffset(void* cls, const char* prop) {
+    if (L.propOffset < 0) return -1;
+    for (uintptr_t c = (uintptr_t)cls, d = 0; c && d < 32; c = Super(c), ++d) {
+        uintptr_t f = U32(c + L.structChildren);
+        for (int k = 0; f && k < 4000; ++k, f = U32(f + L.fieldNext))
+            if (EngineObjectName((void*)f) == prop && EngineObjectName(EngineObjectClass((void*)f)).find("Property") != std::string::npos)
+                return (int)U32(f + L.propOffset);
+    }
+    return -1;
+}
+
+static std::vector<uintptr_t> FieldsOf(uintptr_t cls, int childrenOff, int nextOff) {
+    std::vector<uintptr_t> v;
+    uintptr_t f = U32(cls + childrenOff);
+    for (int k = 0; f && k < 4000; ++k) { v.push_back(f); f = U32(f + nextOff); }
+    return v;
+}
+
+static bool FindReflection() {
+    uintptr_t object = (uintptr_t)EngineFindClass("Core", "Object");
+    uintptr_t actor = (uintptr_t)EngineFindClass("Engine", "Actor");
+    uintptr_t pawn = (uintptr_t)EngineFindClass("Engine", "Pawn");
+    if (!object || !actor || !pawn) { Log("Engine: core classes not found"); return false; }
+    const int lo = 0x20, hi = 0xC0;
+    for (int off = lo; off <= hi; off += 4)
+        if (U32(pawn + off) == actor && U32(actor + off) == object) { L.structSuper = off; break; }
+    // Children + Next: a chain of 30+ objects all owned by Actor.
+    for (int c = lo; c <= hi && L.fieldNext < 0; c += 4) {
+        if (c == L.structSuper || c == L.objOuter) continue;
+        uintptr_t first = U32(actor + c);
+        if (!first || Outer(first) != actor) continue;
+        for (int nx = 0x20; nx <= 0x60; nx += 4) {
+            auto f = FieldsOf(actor, c, nx);
+            bool ok = f.size() >= 30;
+            for (auto x : f) ok = ok && Outer(x) == actor;
+            if (ok) { L.structChildren = c; L.fieldNext = nx; break; }
+        }
+    }
+    if (L.structSuper < 0 || L.fieldNext < 0) { Log("Engine: struct layout not found (super %d, next %d)", L.structSuper, L.fieldNext); return false; }
+    // Properties of Actor, by kind.
+    auto fields = FieldsOf(actor, L.structChildren, L.fieldNext);
+    struct P { uintptr_t o; std::string name, kind; };
+    std::vector<P> props;
+    for (auto f : fields) {
+        std::string k = EngineObjectName(EngineObjectClass((void*)f));
+        if (k.find("Property") != std::string::npos) props.push_back({ f, EngineObjectName((void*)f), k });
+    }
+    for (int es = 0x20; es <= 0x80 && L.propElementSize < 0; es += 4) {
+        int checked = 0; bool ok = true;
+        for (auto& p : props) {
+            uint32_t v = U32(p.o + es);
+            if (p.kind == "IntProperty" || p.kind == "FloatProperty") { ok &= v == 4; ++checked; }
+            else if (p.kind == "ByteProperty") { ok &= v == 1; ++checked; }
+            else if (p.name == "Location") { ok &= v == 12; ++checked; }
+        }
+        if (ok && checked >= 10) L.propElementSize = es;
+    }
+    for (int po = 0x20; po <= 0x80 && L.propOffset < 0 && L.propElementSize >= 0; po += 4) {
+        if (po == L.propElementSize) continue;
+        bool ok = true; int n = 0;
+        std::unordered_set<uint32_t> seen;
+        for (auto& p : props) {
+            if (p.kind == "BoolProperty") continue;
+            uint32_t v = U32(p.o + po);
+            ok &= v >= 0x30 && v < 0x4000 && seen.insert(v).second;
+            if (p.kind == "IntProperty" || p.kind == "FloatProperty" || p.kind == "ObjectProperty") ok &= (v % 4) == 0;
+            ++n;
+        }
+        if (ok && n >= 20) L.propOffset = po;
+    }
+    Log("Engine: reflection: Super +0x%X, Children +0x%X, Next +0x%X, ElementSize +0x%X, Offset +0x%X (%d Actor properties)",
+        L.structSuper, L.structChildren, L.fieldNext, L.propElementSize, L.propOffset, (int)props.size());
+    if (L.propOffset < 0) return false;
+    int loc = EnginePropertyOffset((void*)actor, "Location"), rot = EnginePropertyOffset((void*)actor, "Rotation");
+    int pw = EnginePropertyOffset((void*)EngineFindClass("Engine", "Controller"), "Pawn");
+    Log("Engine: Actor.Location +0x%X, Actor.Rotation +0x%X, Controller.Pawn +0x%X", loc, rot, pw);
+    return loc > 0 && rot > 0 && pw > 0;
+}
+
+// Logs where each player controller's pawn is, every few seconds (dev check: does the reading make sense?).
+static void WorldReport() {
+    static void* pcCls = EngineFindClass("Engine", "PlayerController");
+    static void* ctrlCls = EngineFindClass("Engine", "Controller");
+    static void* actorCls = EngineFindClass("Engine", "Actor");
+    static int pawnOff = EnginePropertyOffset(ctrlCls, "Pawn");
+    static int locOff = EnginePropertyOffset(actorCls, "Location");
+    static int rotOff = EnginePropertyOffset(actorCls, "Rotation");
+    int found = 0;
+    for (int i = 0, n = EngineObjectCount(); i < n; ++i) {
+        void* o = EngineObject(i);
+        if (!o || !EngineIsA(o, pcCls) || !EngineIsInstance(o)) continue;
+        ++found;
+        uintptr_t pawn = U32((uintptr_t)o + pawnOff);
+        float loc[3] = {}; int rot[3] = {};
+        if (pawn) { ReadRaw(pawn + locOff, loc, sizeof(loc)); ReadRaw(pawn + rotOff, rot, sizeof(rot)); }
+        Log("World: %s -> pawn %s at (%.0f, %.0f, %.0f) yaw %d", EnginePath(o).c_str(),
+            pawn ? EngineObjectName(EngineObjectClass((void*)pawn)).c_str() : "none", loc[0], loc[1], loc[2], rot[1] & 0xFFFF);
+    }
+    static int lastFound = -1;
+    if (found == 0 && lastFound != 0) Log("World: no player in the world (main menu?)");
+    lastFound = found;
 }
 
 // A dump of every class name (no game data beyond names) to help build the next steps.
@@ -234,9 +392,20 @@ static DWORD WINAPI ScanThread(LPVOID) {
         if (auto o = EngineObject(i)) sawClass = EngineObjectName(o) == "Class" && EngineObjectClass(o) == o;
     if (!sawClass) { snprintf(s_status, sizeof(s_status), "Engine: self-check failed"); Log("%s", s_status); return 0; }
     WriteDump();
+    if (!FindReflection()) {
+        snprintf(s_status, sizeof(s_status), "Engine: found, but not its type info");
+        Log("%s", s_status);
+        return 0;
+    }
     snprintf(s_status, sizeof(s_status), "Engine: %d objects, %d names (%u ms)", EngineObjectCount(), EngineNameCount(), GetTickCount() - t0);
     Log("%s", s_status);
     s_ready = true;
+    ScriptInstall();
+    for (int tick = 1;; ++tick) {
+        Sleep(1000);
+        DevCommandsPoll();
+        if (tick % 3 == 0) WorldReport();   // dev check
+    }
     return 0;
 }
 
