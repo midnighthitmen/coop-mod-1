@@ -9,6 +9,7 @@
 #include "hooks.h"
 #include "input.h"
 #include "session.h"
+#include "engine.h"
 #include "steam.h"
 #include "log.h"
 #include "version.h"
@@ -68,6 +69,7 @@ static void DrawStatusBox() {
             auto players = SessionPlayers();
             ImGui::Text("Co-op: %d/%d players%s", (int)players.size(), kMaxPlayers, SessionIsHost() ? " (host)" : "");
         }
+        ImGui::TextColored(EngineReady() ? ImVec4(0.7f, 0.8f, 0.7f, 1) : ImVec4(1, 0.7f, 0.4f, 1), "%s", EngineStatus());
         ImGui::TextDisabled("F10: Co-op menu");
     }
     ImGui::End();
@@ -261,6 +263,7 @@ static HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain* sc, UINT sync, UINT
         s_failed = !s_ready;
     }
     SessionTick();
+    if (s_frames == 120) EngineStartScan();   // the engine is up and running by now
 
     bool focused = GetForegroundWindow() == s_hwnd;
     bool down = (GetAsyncKeyState(kMenuKey) & 0x8000) != 0;

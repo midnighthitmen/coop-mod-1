@@ -1,0 +1,31 @@
+#pragma once
+// Access to the game engine (Unreal Engine 2.5 "Vengeance") from inside the game.
+// Found at run time by scanning memory for the engine's object and name tables, with self-checks,
+// so small game patches don't break it. Every read is guarded: a wrong guess logs an error instead of crashing.
+#include <cstdint>
+#include <string>
+
+struct EngineLayout {
+    uintptr_t gObjects = 0;      // address of TArray<UObject*> (data, num, max)
+    uintptr_t gNames = 0;        // address of TArray<FNameEntry*>
+    int nameTextOffset = -1;     // where the text starts inside an FNameEntry
+    bool nameWide = true;        // UTF-16 names (Unreal 2 uses wide chars)
+    int objIndex = -1;           // UObject field offsets
+    int objName = -1;
+    int objClass = -1;
+    int objOuter = -1;
+};
+
+bool EngineReady();                  // the scan finished and passed its checks
+const EngineLayout& Engine();
+int EngineObjectCount();
+int EngineNameCount();
+const char* EngineStatus();          // one line for the overlay
+void EngineStartScan();              // runs on its own thread once the game has drawn some frames
+
+// Object helpers (all safe: return empty/null on bad memory)
+void* EngineObject(int index);
+std::string EngineName(int nameIndex);
+std::string EngineObjectName(void* obj);
+void* EngineObjectClass(void* obj);
+std::string EngineFullName(void* obj);   // "ClassName Outer.Name"

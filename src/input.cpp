@@ -27,6 +27,7 @@ bool MenuOpen() { return s_menu.load(); }
 void SetMenuOpen(bool open) {
     if (open && !s_menu) { s_dx = 0; s_dy = 0; s_wheel = 0; }
     s_menu = open;
+    if (open) ClipCursor(nullptr);   // goes through our hook: frees the cursor right away
 }
 
 // ---------------- DirectInput ----------------
@@ -108,6 +109,33 @@ void InputHookDirectInput(void* di) {
     Log("Input: DirectInput CreateDevice hook %s", ok ? "installed" : "FAILED");
 }
 
+// ---------------- cursor ----------------
+// For mouse-look the game snaps the Windows cursor back to the middle of the window (and may clip it). While the menu is
+// open we skip that, so the menu's cursor moves freely.
+using FnSetCursorPos = BOOL(WINAPI*)(int, int);
+using FnClipCursor = BOOL(WINAPI*)(const RECT*);
+static FnSetCursorPos s_origSetCursorPos = nullptr;
+static FnClipCursor s_origClipCursor = nullptr;
+
+static BOOL WINAPI HookSetCursorPos(int x, int y) {
+    if (s_menu) return TRUE;
+    return s_origSetCursorPos(x, y);
+}
+static BOOL WINAPI HookClipCursor(const RECT* r) {
+    if (s_menu) return s_origClipCursor(nullptr);
+    return s_origClipCursor(r);
+}
+
+static void HookCursorFunctions() {
+    static bool done = false;
+    if (done || !HooksInit()) return;
+    done = true;
+    bool ok = MH_CreateHookApi(L"user32", "SetCursorPos", (void*)&HookSetCursorPos, (void**)&s_origSetCursorPos) == MH_OK &&
+              MH_CreateHookApi(L"user32", "ClipCursor", (void*)&HookClipCursor, (void**)&s_origClipCursor) == MH_OK &&
+              MH_EnableHook(MH_ALL_HOOKS) == MH_OK;
+    Log("Input: cursor hooks %s", ok ? "installed" : "FAILED");
+}
+
 // ---------------- window messages ----------------
 static WNDPROC s_origWndProc = nullptr;
 
@@ -128,6 +156,7 @@ static LRESULT CALLBACK HookWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
 void InputInstallWndProc(HWND hwnd) {
     if (s_origWndProc || !hwnd) return;
+    HookCursorFunctions();
     s_origWndProc = (WNDPROC)SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)HookWndProc);
     Log("Input: window hook %s", s_origWndProc ? "installed" : "FAILED");
 }
