@@ -1,5 +1,6 @@
 #include <windows.h>
 #include <mutex>
+#include <algorithm>
 #include <vector>
 #include <cstdio>
 #include "MinHook.h"
@@ -7,6 +8,7 @@
 #include "engine.h"
 #include "hooks.h"
 #include "log.h"
+#include "ghost.h"
 
 // UObject::ProcessEvent(UFunction*, void* Parms, void* Result) is slot 3 of UObject's vtable (checked in Ghidra:
 // it copies UFunction::ParmsSize (+0xBA) bytes into a frame, calls UFunction::Func (+0xC0), copies them back).
@@ -77,11 +79,53 @@ void* ScriptFindFunction(void* cls, const char* name) {
     return nullptr;
 }
 
+// UObject::ProcessEvent skips functions that have a fixed native number (UFunction::iNative at +0xB4, e.g. Spawn = 278),
+// so those are run the way ProcessEvent runs other natives: build an FFrame with the engine's own FFrame constructor
+// (exe+0x55FEB0, seen in ProcessEvent) and call UFunction::Func (+0xC0) with the result slot at ReturnValueOffset (+0xBC).
+constexpr int kFuncINative = 0xB4, kFuncReturnOffset = 0xBC, kFuncFunc = 0xC0, kFuncPropsSize = 0x60;
+constexpr uintptr_t kFFrameCtorRva = 0x55FEB0;
+using FnFrameCtor = void*(__thiscall*)(void* frame, void* obj, void* node, int codeOffset, void* locals, void* prev);
+using FnNative = void(__thiscall*)(void* obj, void* frame, void* result);
+
+static bool CallNativeRaw(void* obj, void* func, unsigned char* locals, void* result) {
+    static FnFrameCtor ctor = (FnFrameCtor)((uintptr_t)GetModuleHandleW(nullptr) + kFFrameCtorRva);
+    FnNative fn = nullptr;
+    if (!EngineRead((uintptr_t)func + kFuncFunc, &fn, 4) || !fn) return false;
+    __declspec(align(16)) unsigned char frame[0x100] = {};
+    __try {
+        ctor(frame, obj, func, 0, locals, nullptr);
+        fn(obj, frame, result);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+static bool CallNative(void* obj, void* func, void* parms) {
+    uint16_t parmsSize = 0, retOff = 0; int32_t propsSize = 0;
+    EngineRead((uintptr_t)func + kFuncParmsSize, &parmsSize, 2);
+    EngineRead((uintptr_t)func + kFuncReturnOffset, &retOff, 2);
+    EngineRead((uintptr_t)func + kFuncPropsSize, &propsSize, 4);
+    std::vector<unsigned char> locals((size_t)(std::max)((int)parmsSize, (int)propsSize) + 16, 0);
+    memcpy(locals.data(), parms, parmsSize);
+    void* result = (retOff < parmsSize) ? &locals[retOff] : nullptr;
+    unsigned char dummy[16] = {};
+    if (!CallNativeRaw(obj, func, locals.data(), result ? result : dummy)) { Log("Script: a native call crashed and was stopped"); return false; }
+    memcpy(parms, locals.data(), parmsSize);
+    return true;
+}
+
+static bool CallPE(void* obj, void* func, void* parms) {
+    __try { s_origPE(obj, func, parms, nullptr); return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
 bool ScriptCall(void* obj, void* func, void* parms) {
     if (!obj || !func || !s_origPE) return false;
     if (GetCurrentThreadId() != s_gameThread) { Log("Script: call from the wrong thread refused"); return false; }
-    __try { s_origPE(obj, func, parms, nullptr); return true; }
-    __except (EXCEPTION_EXECUTE_HANDLER) { Log("Script: a script call crashed and was stopped"); return false; }
+    uint16_t iNative = 0;
+    EngineRead((uintptr_t)func + kFuncINative, &iNative, 2);
+    if (iNative != 0) return CallNative(obj, func, parms);
+    if (!CallPE(obj, func, parms)) { Log("Script: a script call crashed and was stopped"); return false; }
+    return true;
 }
 
 void* LocalPlayerController() {
@@ -116,6 +160,58 @@ std::string ConsoleCommand(const std::wstring& cmd) {
     return out;   // (the engine owns the result string's memory; it's small and left alone)
 }
 
+ScriptParams::ScriptParams(void* fn) : function(fn) {
+    uint16_t size = 0;
+    if (fn && EngineRead((uintptr_t)fn + kFuncParmsSize, &size, 2) && size > 0 && size < 4096) data.assign(size, 0);
+}
+
+int ScriptParams::offsetOf(const char* name) const {
+    const EngineLayout& L = Engine();
+    uintptr_t f = 0;
+    EngineRead((uintptr_t)function + L.structChildren, &f, 4);
+    for (int k = 0; f && k < 64; ++k) {
+        if (EngineObjectName((void*)f) == name) { uint32_t off = 0; EngineRead(f + L.propOffset, &off, 4); return (int)off; }
+        EngineRead(f + L.fieldNext, &f, 4);
+    }
+    return -1;
+}
+
+int NameIndex(const char* name) {
+    static std::vector<std::pair<std::string, int>> cache;
+    for (auto& c : cache) if (c.first == name) return c.second;
+    for (int i = 0, n = EngineNameCount(); i < n; ++i)
+        if (EngineName(i) == name) { cache.push_back({ name, i }); return i; }
+    return -1;
+}
+
+// "!dumpworld": what's in the current level (class counts of live objects, loaded skeletal meshes) -> coop\world_dump.txt
+static void DumpWorld() {
+    wchar_t path[MAX_PATH];
+    swprintf_s(path, L"%sworld_dump.txt", ModFolder());
+    FILE* f = _wfopen(path, L"w");
+    if (!f) return;
+    std::vector<std::pair<std::string, int>> counts;
+    auto bump = [&](const std::string& k) { for (auto& c : counts) if (c.first == k) { ++c.second; return; } counts.push_back({ k, 1 }); };
+    std::vector<std::string> meshes, anims;
+    for (int i = 0, n = EngineObjectCount(); i < n; ++i) {
+        void* o = EngineObject(i);
+        if (!o) continue;
+        std::string cls = EngineObjectName(EngineObjectClass(o));
+        if (cls == "SkeletalMesh") meshes.push_back(EnginePath(o));
+        else if (cls.find("Anim") != std::string::npos && anims.size() < 400) anims.push_back(cls + " " + EnginePath(o));
+        static void* actorCls = EngineFindClass("Engine", "Actor");
+        if (EngineIsA(o, actorCls) && EngineIsInstance(o)) bump(cls);
+    }
+    fprintf(f, "== actors in the level, by class ==\n");
+    for (auto& c : counts) fprintf(f, "%6d %s\n", c.second, c.first.c_str());
+    fprintf(f, "\n== skeletal meshes loaded (%d) ==\n", (int)meshes.size());
+    for (auto& m : meshes) fprintf(f, "%s\n", m.c_str());
+    fprintf(f, "\n== animation objects (first 400) ==\n");
+    for (auto& a : anims) fprintf(f, "%s\n", a.c_str());
+    fclose(f);
+    Log("Dev: wrote world_dump.txt (%d classes, %d meshes)", (int)counts.size(), (int)meshes.size());
+}
+
 void DevCommandsPoll() {
     wchar_t path[MAX_PATH];
     swprintf_s(path, L"%sdev_commands.txt", ModFolder());
@@ -131,6 +227,8 @@ void DevCommandsPoll() {
     fclose(f);
     DeleteFileW(path);
     for (auto& l : lines) {
+        if (l == L"!dumpworld") { RunOnGameThread([] { DumpWorld(); }); continue; }
+        if (l == L"!ghost") { RunOnGameThread([] { Log("Dev: ghost test: %s", GhostDevSpawnTest().c_str()); }); continue; }
         RunOnGameThread([l] {
             std::string r = ConsoleCommand(l);
             Log("Dev: ran console command (%d chars) -> \"%s\"", (int)l.size(), r.c_str());
