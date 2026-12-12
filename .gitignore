@@ -1,0 +1,25 @@
+# NEVER upload game material. This repo is public.
+# research/ holds the Ghidra database and script source extracted from the game: study only.
+research/
+*.gar
+*.rep/
+*.gpr
+# game file types, in case one is ever copied here by mistake
+*.U
+*.u
+*.bsm
+*.blk
+*.exe
+!tools/**/*.exe
+# build output
+build/
+out/
+bin/
+obj/
+*.pdb
+*.ilk
+*.obj
+.vs/
+# personal settings (Steam IDs, logs)
+config/user*.ini
+*.log
