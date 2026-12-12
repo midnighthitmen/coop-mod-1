@@ -12,6 +12,8 @@
 #include "steam.h"
 #include "log.h"
 #include "version.h"
+#include <string>
+#include <cstring>
 
 // Keys: F10 opens/closes the co-op menu (BioShock doesn't use F10; F8/F9 are its QuickSave/QuickLoad).
 constexpr int kMenuKey = VK_F10;
@@ -64,17 +66,150 @@ static void DrawStatusBox() {
         ImGui::TextColored(ImVec4(0.4f, 1.0f, 0.5f, 1.0f), "BioShock Co-op %s", COOP_VERSION);
         if (SessionGetState() == SessionState::InLobby) {
             auto players = SessionPlayers();
-            ImGui::Text("Co-op: %d/%d players", (int)players.size(), kMaxPlayers);
+            ImGui::Text("Co-op: %d/%d players%s", (int)players.size(), kMaxPlayers, SessionIsHost() ? " (host)" : "");
         }
         ImGui::TextDisabled("F10: Co-op menu");
     }
     ImGui::End();
 }
 
+// ---------- co-op menu ----------
+static char s_nameBuf[64] = "";
+static char s_pwBuf[32] = "";
+static int s_vis = (int)LobbyVisibility::FriendsOnly;
+static char s_joinPwBuf[32] = "";
+static uint64_t s_pwPromptLobby = 0;     // lobby finder row asking for a password
+static bool s_settingsLoaded = false;
+static const ImVec4 kRed(1, 0.45f, 0.4f, 1), kDim(0.6f, 0.6f, 0.65f, 1), kGreen(0.4f, 1.0f, 0.5f, 1);
+
+static void VisibilityRadios() {
+    ImGui::RadioButton("Friends only", &s_vis, (int)LobbyVisibility::FriendsOnly);
+    ImGui::SameLine(); ImGui::TextDisabled("- your Steam friends can see and join it");
+    ImGui::RadioButton("Public", &s_vis, (int)LobbyVisibility::Public);
+    ImGui::SameLine(); ImGui::TextDisabled("- anyone with the mod can find it");
+    ImGui::RadioButton("Invite only", &s_vis, (int)LobbyVisibility::InviteOnly);
+    ImGui::SameLine(); ImGui::TextDisabled("- only people you invite");
+}
+
+static LobbySettings SettingsFromUi() {
+    LobbySettings s;
+    s.name = s_nameBuf;
+    s.visibility = (LobbyVisibility)s_vis;
+    s.password = s_pwBuf;
+    return s;
+}
+
+static void DrawHostTab(float w) {
+    ImGui::TextUnformatted("Session name");
+    ImGui::SetNextItemWidth(w);
+    ImGui::InputTextWithHint("##name", (std::string(SteamPersonaName()) + "'s game").c_str(), s_nameBuf, sizeof(s_nameBuf));
+    ImGui::Spacing();
+    ImGui::TextUnformatted("Who can join");
+    VisibilityRadios();
+    ImGui::Spacing();
+    ImGui::TextUnformatted("Password (optional)");
+    ImGui::SetNextItemWidth(w);
+    ImGui::InputTextWithHint("##pw", "leave empty for no password", s_pwBuf, sizeof(s_pwBuf), ImGuiInputTextFlags_Password);
+    ImGui::Spacing();
+    if (ImGui::Button("Host co-op session", ImVec2(w, 0))) SessionHost(SettingsFromUi());
+    ImGui::TextWrapped("Friends can also join you from an invite, or by right-clicking you in their Steam friends list and choosing \"Join Game\".");
+}
+
+static void DrawFindTab(float w) {
+    bool busy = SessionLobbyListBusy();
+    if (busy) ImGui::BeginDisabled();
+    if (ImGui::Button(busy ? "Searching..." : "Refresh", ImVec2(w, 0))) SessionRefreshLobbyList();
+    if (busy) ImGui::EndDisabled();
+    auto list = SessionLobbyList();
+    if (list.empty()) { ImGui::TextDisabled(busy ? "Searching..." : "No sessions found. Press Refresh, or host your own."); return; }
+    if (ImGui::BeginTable("lobbies", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_ScrollY,
+                          ImVec2(w, 320 * ImGui::GetIO().FontGlobalScale))) {
+        ImGui::TableSetupColumn("Session", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("Players", ImGuiTableColumnFlags_WidthFixed);
+        ImGui::TableSetupColumn("Status", ImGuiTableColumnFlags_WidthFixed);
+        ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed);
+        ImGui::TableHeadersRow();
+        for (auto& l : list) {
+            ImGui::PushID((int)(l.lobby & 0x7fffffff));
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::Text("%s%s", l.name.c_str(), l.hasPassword ? "  [password]" : "");
+            ImGui::TextColored(kDim, "host: %s%s", l.hostName.c_str(), l.friendsOnly ? "  (friend's game)" : "");
+            ImGui::TableNextColumn(); ImGui::Text("%d/%d", l.players, kMaxPlayers);
+            ImGui::TableNextColumn(); ImGui::TextUnformatted(l.status.c_str());
+            ImGui::TableNextColumn();
+            bool full = l.players >= kMaxPlayers;
+            if (!l.versionOk) ImGui::TextColored(kRed, "needs v%s", l.version.c_str());
+            else if (full) ImGui::TextDisabled("full");
+            else if (ImGui::Button("Join")) {
+                if (l.hasPassword) { s_pwPromptLobby = l.lobby; s_joinPwBuf[0] = 0; }
+                else SessionJoin(l.lobby, "");
+            }
+            if (s_pwPromptLobby == l.lobby) {
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                ImGui::SetNextItemWidth(-1);
+                bool enter = ImGui::InputTextWithHint("##jpw", "password", s_joinPwBuf, sizeof(s_joinPwBuf),
+                                                      ImGuiInputTextFlags_Password | ImGuiInputTextFlags_EnterReturnsTrue);
+                ImGui::TableNextColumn(); ImGui::TableNextColumn(); ImGui::TableNextColumn();
+                if (ImGui::Button("OK") || enter) { SessionJoin(l.lobby, s_joinPwBuf); s_pwPromptLobby = 0; }
+            }
+            ImGui::PopID();
+        }
+        ImGui::EndTable();
+    }
+}
+
+static void DrawPlayers() {
+    auto players = SessionPlayers();
+    ImGui::Text("Players (%d/%d)", (int)players.size(), kMaxPlayers);
+    if (ImGui::BeginTable("players", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV)) {
+        ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("Role", ImGuiTableColumnFlags_WidthFixed);
+        ImGui::TableSetupColumn("Ping", ImGuiTableColumnFlags_WidthFixed);
+        for (auto& p : players) {
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn(); ImGui::TextUnformatted(p.name.c_str());
+            ImGui::TableNextColumn(); ImGui::TextUnformatted(p.isHost ? "Host" : "Player");
+            ImGui::TableNextColumn();
+            if (p.isLocal) ImGui::TextDisabled("you");
+            else if (!p.welcomed) ImGui::TextDisabled("joining...");
+            else if (p.pingMs < 0) ImGui::TextDisabled("connecting...");
+            else ImGui::Text("%d ms", p.pingMs);
+        }
+        ImGui::EndTable();
+    }
+}
+
+static void DrawSessionPanel(float w) {
+    if (SessionIsHost()) {
+        if (!s_settingsLoaded) {
+            LobbySettings cur = SessionGetSettings();
+            strncpy(s_nameBuf, cur.name.c_str(), sizeof(s_nameBuf) - 1);
+            strncpy(s_pwBuf, cur.password.c_str(), sizeof(s_pwBuf) - 1);
+            s_vis = (int)cur.visibility;
+            s_settingsLoaded = true;
+        }
+        if (ImGui::CollapsingHeader("Session settings")) {
+            ImGui::SetNextItemWidth(w);
+            ImGui::InputText("##name", s_nameBuf, sizeof(s_nameBuf));
+            VisibilityRadios();
+            ImGui::SetNextItemWidth(w);
+            ImGui::InputTextWithHint("##pw", "password (empty = none)", s_pwBuf, sizeof(s_pwBuf), ImGuiInputTextFlags_Password);
+            if (ImGui::Button("Apply settings", ImVec2(w, 0))) SessionApplySettings(SettingsFromUi());
+            ImGui::Separator();
+        }
+    }
+    if (ImGui::Button("Invite Steam friends", ImVec2(w, 0))) SessionInviteFriends();
+    if (ImGui::Button("Leave session", ImVec2(w, 0))) { SessionLeave(); s_settingsLoaded = false; }
+    ImGui::Spacing();
+    DrawPlayers();
+}
+
 static void DrawMenu() {
     ImGuiIO& io = ImGui::GetIO();
     ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(520 * io.FontGlobalScale, 0), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(640 * io.FontGlobalScale, 0), ImGuiCond_Always);
     bool open = true;
     if (ImGui::Begin("BioShock Co-op", &open, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove)) {
         if (!SteamReady()) {
@@ -82,39 +217,34 @@ static void DrawMenu() {
         } else {
             ImGui::Text("You: %s", SteamPersonaName());
             SessionState st = SessionGetState();
-            ImVec4 col = st == SessionState::Failed ? ImVec4(1, 0.45f, 0.4f, 1) : ImVec4(0.8f, 0.85f, 1, 1);
-            ImGui::TextColored(col, "%s", SessionStatusText());
+            ImGui::TextColored(st == SessionState::Failed ? kRed : st == SessionState::InLobby ? kGreen : ImVec4(0.8f, 0.85f, 1, 1),
+                               "%s", SessionStatusText());
             ImGui::Separator();
-
             float w = ImGui::GetContentRegionAvail().x;
             if (st == SessionState::InLobby) {
-                if (ImGui::Button("Invite Steam friends", ImVec2(w, 0))) SessionInviteFriends();
-                if (ImGui::Button("Leave session", ImVec2(w, 0))) SessionLeave();
-                ImGui::Spacing();
-                auto players = SessionPlayers();
-                ImGui::Text("Players (%d/%d)", (int)players.size(), kMaxPlayers);
-                if (ImGui::BeginTable("players", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV)) {
-                    ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch);
-                    ImGui::TableSetupColumn("Role", ImGuiTableColumnFlags_WidthFixed);
-                    ImGui::TableSetupColumn("Ping", ImGuiTableColumnFlags_WidthFixed);
-                    for (auto& p : players) {
-                        ImGui::TableNextRow();
-                        ImGui::TableNextColumn(); ImGui::TextUnformatted(p.name.c_str());
-                        ImGui::TableNextColumn(); ImGui::TextUnformatted(p.isHost ? "Host" : "Player");
-                        ImGui::TableNextColumn();
-                        if (p.isLocal) ImGui::TextDisabled("you");
-                        else if (!p.versionOk) ImGui::TextColored(ImVec4(1, 0.45f, 0.4f, 1), "wrong version");
-                        else if (p.pingMs < 0) ImGui::TextDisabled("connecting...");
-                        else ImGui::Text("%d ms", p.pingMs);
-                    }
-                    ImGui::EndTable();
-                }
-            } else if (st == SessionState::Creating || st == SessionState::Joining) {
+                DrawSessionPanel(w);
+            } else if (st == SessionState::Handshake && SessionWaitingForPassword()) {
+                ImGui::TextUnformatted("Enter the session password:");
+                ImGui::SetNextItemWidth(w);
+                bool enter = ImGui::InputText("##ipw", s_joinPwBuf, sizeof(s_joinPwBuf),
+                                              ImGuiInputTextFlags_Password | ImGuiInputTextFlags_EnterReturnsTrue);
+                if (ImGui::Button("Join", ImVec2(w, 0)) || enter) SessionSubmitPassword(s_joinPwBuf);
+                if (ImGui::Button("Cancel", ImVec2(w, 0))) SessionLeave();
+            } else if (st == SessionState::Creating || st == SessionState::Joining || st == SessionState::Handshake) {
                 ImGui::TextDisabled("Please wait...");
                 if (ImGui::Button("Cancel", ImVec2(w, 0))) SessionLeave();
             } else {
-                if (ImGui::Button("Host a co-op game", ImVec2(w, 0))) SessionHost();
-                ImGui::TextWrapped("To join a friend: accept their invite in Steam, or right-click them in your Steam friends list and choose \"Join Game\".");
+                s_settingsLoaded = false;
+                if (ImGui::BeginTabBar("tabs")) {
+                    if (ImGui::BeginTabItem("Host a game")) { DrawHostTab(w); ImGui::EndTabItem(); }
+                    if (ImGui::BeginTabItem("Find a game")) {
+                        static bool first = true;
+                        if (first) { SessionRefreshLobbyList(); first = false; }
+                        DrawFindTab(w);
+                        ImGui::EndTabItem();
+                    }
+                    ImGui::EndTabBar();
+                }
             }
         }
         ImGui::Spacing();

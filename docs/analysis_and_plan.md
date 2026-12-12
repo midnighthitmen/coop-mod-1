@@ -88,6 +88,25 @@ Little Sisters and scripted sequences will need one-by-one work.
   audio diaries, Little Sister rewards and Sea Slug / ADAM gifts count for **everyone**, so nobody loses
   progression. Ammo, money and consumables are personal: each player gets their own copy of each pickup.
 
+### Added by the user (2026-12-11, second round)
+- **Inside the game's own menu if possible.** BioShock's menus are Flash (Scaleform) files. Next we'll look into
+  adding a "Co-op" entry to the real main menu. If that can't be done cleanly, the F10 overlay menu stays (user OK with that).
+- **Start together**: with up to 4 players in the lobby, the host picks **New Game** or **Load** in the normal menu
+  and everyone's game follows into the same save/map.
+- **Everyone keeps the save, anyone can host next time.** Every save and autosave in a co-op campaign is copied to all
+  players. Each player's own character (health, upgrades, plasmids, tonics, inventory, money) is stored *inside* that shared save,
+  so it doesn't matter who hosts the next session. Co-op campaign saves are kept apart from single-player saves.
+  (Saves are files in `Documents\BioshockHD\BioShock\SaveGames`; the exact format gets checked once a save exists.)
+- **Lobby finder** ("server browser"): lists public co-op sessions anywhere, plus your friends' sessions.
+  Lobby types: Public / Friends only / Invite only, plus an optional **password**. *Done in v0.3.0 (lobby layer).*
+  The password is checked by the host's mod (the lobby only stores "has password"; a hash is sent, never the password).
+  Not bank-grade security, but it keeps strangers out.
+- **Drop-in / drop-out**: players can join a session that's already being played. Plan: when someone joins mid-game, the host
+  makes a quick save, sends it to them, and they load straight into the same spot (next to the host). When they leave, the
+  game carries on for everyone else.
+- If the **host leaves**, the session can't continue without their world. Everyone gets the latest co-op save, so any
+  of them can host and continue.
+
 ## Player body options
 1. **Stand-in from BioShock 1 itself (first version).** Use one of the game's own human NPC bodies (e.g. a plain
    male Rapture citizen or splicer) as the shared player body. Its animations (walk, run, crouch, hit) already work in

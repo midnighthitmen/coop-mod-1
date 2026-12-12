@@ -23,6 +23,9 @@ static bool Resolve() {
     ok &= Get(h, a.GetPersonaName, "SteamAPI_ISteamFriends_GetPersonaName");
     ok &= Get(h, a.GetFriendPersonaName, "SteamAPI_ISteamFriends_GetFriendPersonaName");
     ok &= Get(h, a.ActivateGameOverlayInviteDialog, "SteamAPI_ISteamFriends_ActivateGameOverlayInviteDialog");
+    ok &= Get(h, a.GetFriendCount, "SteamAPI_ISteamFriends_GetFriendCount");
+    ok &= Get(h, a.GetFriendByIndex, "SteamAPI_ISteamFriends_GetFriendByIndex");
+    ok &= Get(h, a.GetFriendGamePlayed, "SteamAPI_ISteamFriends_GetFriendGamePlayed");
     ok &= Get(h, a.SetRichPresence, "SteamAPI_ISteamFriends_SetRichPresence");
     ok &= Get(h, a.ClearRichPresence, "SteamAPI_ISteamFriends_ClearRichPresence");
     ok &= Get(h, a.CreateLobby, "SteamAPI_ISteamMatchmaking_CreateLobby");
@@ -33,6 +36,14 @@ static bool Resolve() {
     ok &= Get(h, a.SetLobbyData, "SteamAPI_ISteamMatchmaking_SetLobbyData");
     ok &= Get(h, a.GetLobbyData, "SteamAPI_ISteamMatchmaking_GetLobbyData");
     ok &= Get(h, a.GetLobbyOwner, "SteamAPI_ISteamMatchmaking_GetLobbyOwner");
+    ok &= Get(h, a.RequestLobbyList, "SteamAPI_ISteamMatchmaking_RequestLobbyList");
+    ok &= Get(h, a.AddRequestLobbyListStringFilter, "SteamAPI_ISteamMatchmaking_AddRequestLobbyListStringFilter");
+    ok &= Get(h, a.AddRequestLobbyListDistanceFilter, "SteamAPI_ISteamMatchmaking_AddRequestLobbyListDistanceFilter");
+    ok &= Get(h, a.AddRequestLobbyListResultCountFilter, "SteamAPI_ISteamMatchmaking_AddRequestLobbyListResultCountFilter");
+    ok &= Get(h, a.GetLobbyByIndex, "SteamAPI_ISteamMatchmaking_GetLobbyByIndex");
+    ok &= Get(h, a.SetLobbyType, "SteamAPI_ISteamMatchmaking_SetLobbyType");
+    ok &= Get(h, a.SetLobbyJoinable, "SteamAPI_ISteamMatchmaking_SetLobbyJoinable");
+    ok &= Get(h, a.RequestLobbyData, "SteamAPI_ISteamMatchmaking_RequestLobbyData");
     ok &= Get(h, a.IsAPICallCompleted, "SteamAPI_ISteamUtils_IsAPICallCompleted");
     ok &= Get(h, a.GetAPICallResult, "SteamAPI_ISteamUtils_GetAPICallResult");
     ok &= Get(h, a.GetSteamID, "SteamAPI_ISteamUser_GetSteamID");

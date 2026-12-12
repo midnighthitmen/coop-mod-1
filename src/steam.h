@@ -13,6 +13,9 @@ struct SteamApi {
     const char* (__cdecl* GetPersonaName)(void*) = nullptr;
     const char* (__cdecl* GetFriendPersonaName)(void*, uint64_t) = nullptr;
     void (__cdecl* ActivateGameOverlayInviteDialog)(void*, uint64_t) = nullptr;
+    int (__cdecl* GetFriendCount)(void*, int) = nullptr;
+    uint64_t (__cdecl* GetFriendByIndex)(void*, int, int) = nullptr;
+    bool (__cdecl* GetFriendGamePlayed)(void*, uint64_t, void*) = nullptr;
     bool (__cdecl* SetRichPresence)(void*, const char*, const char*) = nullptr;
     void (__cdecl* ClearRichPresence)(void*) = nullptr;
     // ISteamMatchmaking
@@ -24,6 +27,14 @@ struct SteamApi {
     bool (__cdecl* SetLobbyData)(void*, uint64_t, const char*, const char*) = nullptr;
     const char* (__cdecl* GetLobbyData)(void*, uint64_t, const char*) = nullptr;
     uint64_t (__cdecl* GetLobbyOwner)(void*, uint64_t) = nullptr;
+    SteamAPICall_t (__cdecl* RequestLobbyList)(void*) = nullptr;
+    void (__cdecl* AddRequestLobbyListStringFilter)(void*, const char*, const char*, int) = nullptr;
+    void (__cdecl* AddRequestLobbyListDistanceFilter)(void*, int) = nullptr;
+    void (__cdecl* AddRequestLobbyListResultCountFilter)(void*, int) = nullptr;
+    uint64_t (__cdecl* GetLobbyByIndex)(void*, int) = nullptr;
+    bool (__cdecl* SetLobbyType)(void*, uint64_t, int) = nullptr;
+    bool (__cdecl* SetLobbyJoinable)(void*, uint64_t, bool) = nullptr;
+    bool (__cdecl* RequestLobbyData)(void*, uint64_t) = nullptr;
     // ISteamUtils
     bool (__cdecl* IsAPICallCompleted)(void*, SteamAPICall_t, bool*) = nullptr;
     bool (__cdecl* GetAPICallResult)(void*, SteamAPICall_t, void*, int, int, bool*) = nullptr;

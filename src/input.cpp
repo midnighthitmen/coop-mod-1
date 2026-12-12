@@ -17,7 +17,10 @@ static std::atomic<long> s_dx{ 0 }, s_dy{ 0 }, s_wheel{ 0 };
 static std::atomic<int> s_buttons{ 0 };          // bit0 left, bit1 right, bit2 middle (from DirectInput)
 static std::atomic<bool> s_diMouseSeen{ false };
 static std::atomic<DWORD> s_lastWinMouse{ 0 };
-static void* s_mouseDev = nullptr;               // the game's DirectInput mouse device
+static void* s_mouseDevs[4] = {};                // the game's DirectInput mouse devices (it makes more than one)
+static void* s_kbDevs[4] = {};
+static bool IsKeyboardDev(void* d) { for (void* k : s_kbDevs) if (k && k == d) return true; return false; }
+static bool IsMouseDev(void* d) { for (void* m : s_mouseDevs) if (m && m == d) return true; return false; }
 static float s_cx = -1, s_cy = -1;               // our own cursor when the mouse comes from DirectInput
 
 bool MenuOpen() { return s_menu.load(); }
@@ -43,7 +46,9 @@ static HRESULT STDMETHODCALLTYPE HookGetState(void* self, DWORD cb, LPVOID data)
             s_buttons = (m->rgbButtons[0] & 0x80 ? 1 : 0) | (m->rgbButtons[1] & 0x80 ? 2 : 0) | (m->rgbButtons[2] & 0x80 ? 4 : 0);
             s_diMouseSeen = true;
         }
-        memset(data, 0, cb);   // the game sees no movement, no keys
+        // Mouse and keyboard: the game sees no movement, no keys. Controllers are left alone (zeroed joystick
+        // axes would read as "stick pushed fully left").
+        if (cb == sizeof(DIMOUSESTATE) || cb == sizeof(DIMOUSESTATE2) || cb == 256) memset(data, 0, cb);
     }
     return hr;
 }
@@ -51,7 +56,7 @@ static HRESULT STDMETHODCALLTYPE HookGetState(void* self, DWORD cb, LPVOID data)
 static HRESULT STDMETHODCALLTYPE HookGetData(void* self, DWORD cbObj, LPDIDEVICEOBJECTDATA rg, LPDWORD inOut, DWORD flags) {
     HRESULT hr = s_origData(self, cbObj, rg, inOut, flags);
     if (SUCCEEDED(hr) && s_menu && inOut) {
-        if (self == s_mouseDev && rg) {
+        if (IsMouseDev(self) && rg) {
             for (DWORD i = 0; i < *inOut; ++i) {
                 auto* e = (DIDEVICEOBJECTDATA*)((BYTE*)rg + i * cbObj);
                 switch (e->dwOfs) {
@@ -65,7 +70,7 @@ static HRESULT STDMETHODCALLTYPE HookGetData(void* self, DWORD cbObj, LPDIDEVICE
             }
             s_diMouseSeen = true;
         }
-        if (!(flags & DIGDD_PEEK)) *inOut = 0;
+        if (!(flags & DIGDD_PEEK) && (IsMouseDev(self) || IsKeyboardDev(self))) *inOut = 0;
     }
     return hr;
 }
@@ -86,7 +91,8 @@ static HRESULT STDMETHODCALLTYPE HookCreateDevice(void* self, REFGUID g, void** 
     if (SUCCEEDED(hr) && out && *out) {
         bool mouse = IsEqualGUID(g, GUID_SysMouse) != 0, kb = IsEqualGUID(g, GUID_SysKeyboard) != 0;
         Log("Input: game created a DirectInput %s", mouse ? "mouse" : kb ? "keyboard" : "device (other)");
-        if (mouse) s_mouseDev = *out;
+        if (mouse) { for (void*& m : s_mouseDevs) if (!m) { m = *out; break; } }
+        if (kb) { for (void*& k : s_kbDevs) if (!k) { k = *out; break; } }
         HookDeviceVtable(*out);
     }
     return hr;

@@ -13,11 +13,14 @@
 #pragma pack(push, 8)
 struct LobbyCreated_t { int32_t result; uint64_t lobby; };                                   // id 513
 struct LobbyEnter_t { uint64_t lobby; uint32_t perms; bool locked; uint32_t response; };      // id 504
+struct LobbyMatchList_t { uint32_t count; };                                                  // id 510
 struct GameLobbyJoinRequested_t { uint64_t lobby; uint64_t friendId; };                       // id 333
 struct P2PSessionRequest_t { uint64_t remote; };                                              // id 1202
+struct FriendGameInfo_t { uint64_t gameId; uint32_t ip; uint16_t port; uint16_t queryPort; uint64_t lobby; };
 #pragma pack(pop)
 static_assert(sizeof(LobbyCreated_t) == 16, "LobbyCreated_t size");
 static_assert(sizeof(LobbyEnter_t) == 24, "LobbyEnter_t size");
+static_assert(sizeof(FriendGameInfo_t) == 24, "FriendGameInfo_t size");
 
 // Same declaration as Steam's CCallbackBase, so MSVC gives it the same layout Steam expects.
 class CCallbackBase {
@@ -45,31 +48,53 @@ private:
 };
 
 // ---------- packets ----------
-enum : uint8_t { PKT_PING = 1, PKT_PONG = 2 };
+enum : uint8_t { PKT_PING = 1, PKT_PONG = 2, PKT_HELLO = 3, PKT_WELCOME = 4, PKT_REJECT = 5 };
+enum : uint8_t { REJECT_VERSION = 1, REJECT_PASSWORD = 2, REJECT_FULL = 3 };
 #pragma pack(push, 1)
 struct PktHeader { uint32_t magic; uint8_t proto; uint8_t type; };
 struct PktPing { PktHeader h; uint32_t seq; uint32_t sentMs; };
+struct PktHello { PktHeader h; char version[16]; uint64_t passwordHash; };
+struct PktReject { PktHeader h; uint8_t reason; };
 #pragma pack(pop)
 constexpr uint32_t kMagic = 0x4F435342; // "BSCO"
-constexpr uint8_t kProto = 1;
+constexpr uint8_t kProto = 2;
+constexpr int kSendUnreliable = 0, kSendReliable = 2;
+static const char* kGameTag = "bioshock_remastered_coop";
+constexpr uint64_t kBioShockAppId = 409710;
 
 // ---------- state ----------
 static std::mutex s_mx;                 // Steam callbacks run on the game's thread; the overlay runs per frame
 static SessionState s_state = SessionState::Offline;
 static char s_status[256] = "Not in a co-op session";
 static uint64_t s_lobby = 0, s_self = 0;
-static SteamAPICall_t s_pendingCall = 0;
+static SteamAPICall_t s_pendingCall = 0, s_listCall = 0;
 static uint64_t s_pendingJoin = 0;      // lobby to join (from an invite)
 static std::vector<uint64_t> s_p2pRequests;
 static std::vector<PlayerInfo> s_players;
-static DWORD s_lastPing = 0, s_lastRefresh = 0;
+static DWORD s_lastPing = 0, s_lastRefresh = 0, s_lastHello = 0, s_handshakeStart = 0;
 static uint32_t s_seq = 0;
 static bool s_callbacksRegistered = false;
+static bool s_isHost = false;
+static LobbySettings s_settings;
+static std::string s_joinPassword;
+static bool s_waitingForPassword = false;
+static std::vector<LobbyListing> s_list;
+static std::vector<uint64_t> s_friendLobbies;
 
 static void SetStatus(SessionState st, const char* fmt, ...) {
     s_state = st;
     va_list a; va_start(a, fmt); vsnprintf(s_status, sizeof(s_status), fmt, a); va_end(a);
     Log("Session: %s", s_status);
+}
+
+// Not real security - just keeps strangers out. The password itself is never sent or stored in the lobby.
+static uint64_t HashPassword(uint64_t lobby, const std::string& pw) {
+    if (pw.empty()) return 0;
+    uint64_t h = 1469598103934665603ULL;
+    auto mix = [&](uint8_t b) { h ^= b; h *= 1099511628211ULL; };
+    for (int i = 0; i < 8; ++i) mix((uint8_t)(lobby >> (i * 8)));
+    for (char c : pw) mix((uint8_t)c);
+    return h ? h : 1;
 }
 
 static void OnJoinRequested(const GameLobbyJoinRequested_t& e) {
@@ -97,23 +122,48 @@ static PlayerInfo* FindPlayer(uint64_t id) {
     for (auto& p : s_players) if (p.steamId == id) return &p;
     return nullptr;
 }
+static PlayerInfo* HostPlayer() {
+    for (auto& p : s_players) if (p.isHost) return &p;
+    return nullptr;
+}
+
+static void SendTo(SteamApi* s, uint64_t id, const void* data, uint32_t size, int type = kSendUnreliable) {
+    s->SendP2PPacket(s->net, id, data, size, type, 0);
+}
+
+static void WriteLobbyData(SteamApi* s) {
+    if (!s_isHost || !s_lobby) return;
+    char n[8];
+    snprintf(n, sizeof(n), "%d", (int)s_players.size());
+    s->SetLobbyData(s->mm, s_lobby, "game", kGameTag);
+    s->SetLobbyData(s->mm, s_lobby, "coop_ver", COOP_VERSION);
+    s->SetLobbyData(s->mm, s_lobby, "name", s_settings.name.c_str());
+    s->SetLobbyData(s->mm, s_lobby, "host_name", SteamPersonaName());
+    s->SetLobbyData(s->mm, s_lobby, "pw", s_settings.password.empty() ? "0" : "1");
+    s->SetLobbyData(s->mm, s_lobby, "vis", s_settings.visibility == LobbyVisibility::Public ? "public" :
+                                           s_settings.visibility == LobbyVisibility::FriendsOnly ? "friends" : "invite");
+    s->SetLobbyData(s->mm, s_lobby, "players", n);
+    s->SetLobbyData(s->mm, s_lobby, "status", "In the main menu");   // later: map name / "Playing"
+}
 
 static void RefreshMembers(SteamApi* s) {
     uint64_t owner = s->GetLobbyOwner(s->mm, s_lobby);
     int n = s->GetNumLobbyMembers(s->mm, s_lobby);
     std::vector<PlayerInfo> now;
-    for (int i = 0; i < n && i < kMaxPlayers; ++i) {
+    for (int i = 0; i < n; ++i) {
         uint64_t id = s->GetLobbyMemberByIndex(s->mm, s_lobby, i);
         PlayerInfo pi;
-        if (PlayerInfo* old = FindPlayer(id)) pi = *old;
+        bool isNew = true;
+        if (PlayerInfo* old = FindPlayer(id)) { pi = *old; isNew = false; }
         pi.steamId = id;
         const char* nm = s->GetFriendPersonaName(s->friends, id);
-        pi.name = nm ? nm : "?";
+        pi.name = (nm && *nm) ? nm : "(joining)";
         pi.isHost = (id == owner);
         pi.isLocal = (id == s_self);
-        if (!pi.isLocal && !FindPlayer(id)) {
+        if (pi.isLocal || pi.isHost) pi.welcomed = pi.welcomed || pi.isLocal || pi.isHost;
+        if (isNew && !pi.isLocal) {
             s->AcceptP2PSessionWithUser(s->net, id);
-            Log("Session: player joined the lobby");
+            Log("Session: player entered the lobby");
         }
         now.push_back(pi);
     }
@@ -124,17 +174,22 @@ static void RefreshMembers(SteamApi* s) {
             if (!still) { s->CloseP2PSessionWithUser(s->net, old.steamId); Log("Session: player left the lobby"); }
         }
     s_players = now;
+    // The host left: Steam hands the lobby to someone else. Game sync can't continue without the host's world.
+    if (!s_isHost && owner == s_self && s_state == SessionState::InLobby) {
+        s_isHost = true;
+        Log("Session: the host left - this player now owns the lobby");
+    }
+    WriteLobbyData(s);
 }
 
 static void EnteredLobby(SteamApi* s, uint64_t lobby, bool asHost) {
     s_lobby = lobby;
     s_players.clear();
-    if (asHost) {
-        s->SetLobbyData(s->mm, lobby, "coop_ver", COOP_VERSION);
-        s->SetLobbyData(s->mm, lobby, "game", "bioshock_remastered_coop");
-    } else {
+    s_isHost = asHost;
+    if (!asHost) {
         const char* v = s->GetLobbyData(s->mm, lobby, "coop_ver");
-        if (!v || strcmp(v, COOP_VERSION) != 0) {
+        const char* tag = s->GetLobbyData(s->mm, lobby, "game");
+        if (!tag || strcmp(tag, kGameTag) != 0 || !v || strcmp(v, COOP_VERSION) != 0) {
             s->LeaveLobby(s->mm, lobby);
             s_lobby = 0;
             SetStatus(SessionState::Failed, "Can't join: the host has co-op mod version %s, you have %s. Both players need the same version.",
@@ -146,7 +201,25 @@ static void EnteredLobby(SteamApi* s, uint64_t lobby, bool asHost) {
     snprintf(connect, sizeof(connect), "+connect_lobby %llu", (unsigned long long)lobby);
     s->SetRichPresence(s->friends, "connect", connect);   // lets friends use "Join Game" in Steam
     RefreshMembers(s);
-    SetStatus(SessionState::InLobby, asHost ? "Hosting a co-op session" : "In a co-op session");
+    if (asHost) {
+        SetStatus(SessionState::InLobby, "Hosting a co-op session");
+        return;
+    }
+    const char* pw = s->GetLobbyData(s->mm, lobby, "pw");
+    s_waitingForPassword = (pw && strcmp(pw, "1") == 0 && s_joinPassword.empty());
+    s_handshakeStart = GetTickCount();
+    s_lastHello = 0;
+    SetStatus(SessionState::Handshake, s_waitingForPassword ? "This session has a password." : "Connecting to the host...");
+}
+
+static void SendHello(SteamApi* s) {
+    PlayerInfo* host = HostPlayer();
+    if (!host) return;
+    PktHello pk{};
+    pk.h = { kMagic, kProto, PKT_HELLO };
+    strncpy(pk.version, COOP_VERSION, sizeof(pk.version) - 1);
+    pk.passwordHash = HashPassword(s_lobby, s_joinPassword);
+    SendTo(s, host->steamId, &pk, sizeof(pk), kSendReliable);
 }
 
 static void PollCallResult(SteamApi* s) {
@@ -172,8 +245,38 @@ static void PollCallResult(SteamApi* s) {
     }
 }
 
-static void SendTo(SteamApi* s, uint64_t id, const void* data, uint32_t size) {
-    s->SendP2PPacket(s->net, id, data, size, 0 /* unreliable */, 0);
+static void PollLobbyList(SteamApi* s) {
+    if (s_listCall) {
+        bool failed = false;
+        if (s->IsAPICallCompleted(s->utils, s_listCall, &failed)) {
+            LobbyMatchList_t r{};
+            bool ok = s->GetAPICallResult(s->utils, s_listCall, &r, sizeof(r), 510, &failed) && !failed;
+            s_listCall = 0;
+            s_list.clear();
+            std::vector<uint64_t> ids;
+            if (ok) for (uint32_t i = 0; i < r.count; ++i) ids.push_back(s->GetLobbyByIndex(s->mm, (int)i));
+            for (uint64_t f : s_friendLobbies) {
+                bool dup = false;
+                for (uint64_t x : ids) dup |= (x == f);
+                if (!dup) ids.push_back(f);
+            }
+            for (uint64_t id : ids) { LobbyListing l; l.lobby = id; s_list.push_back(l); }
+            Log("Session: lobby finder found %d session(s)", (int)s_list.size());
+        }
+    }
+    // Fill in / refresh details (friends' lobbies arrive a moment after RequestLobbyData).
+    for (auto& l : s_list) {
+        auto get = [&](const char* k) { const char* v = s->GetLobbyData(s->mm, l.lobby, k); return std::string(v ? v : ""); };
+        l.name = get("name");
+        l.hostName = get("host_name");
+        l.version = get("coop_ver");
+        l.status = get("status");
+        l.players = atoi(get("players").c_str());
+        l.hasPassword = get("pw") == "1";
+        l.friendsOnly = get("vis") != "public";
+        l.versionOk = (l.version == COOP_VERSION);
+        if (get("game") != kGameTag) l.name.clear();   // not ours (or data not arrived yet)
+    }
 }
 
 static void ReadPackets(SteamApi* s) {
@@ -183,11 +286,46 @@ static void ReadPackets(SteamApi* s) {
         uint64_t from = 0;
         if (!s->ReadP2PPacket(s->net, buf, sizeof(buf), &size, &from, 0)) break;
         PlayerInfo* p = FindPlayer(from);
-        if (!p || p->isLocal) continue;                                  // only accept packets from lobby members
+        if (!p || p->isLocal) continue;                                  // only lobby members
         if (size < sizeof(PktHeader)) continue;
         PktHeader* h = (PktHeader*)buf;
-        if (h->magic != kMagic) continue;
-        if (h->proto != kProto) { p->versionOk = false; continue; }
+        if (h->magic != kMagic || h->proto != kProto) continue;
+
+        if (h->type == PKT_HELLO && s_isHost && size == sizeof(PktHello)) {
+            PktHello* pk = (PktHello*)buf;
+            pk->version[sizeof(pk->version) - 1] = 0;
+            uint8_t reason = 0;
+            int welcomed = 0;
+            for (auto& q : s_players) welcomed += q.welcomed ? 1 : 0;
+            if (strcmp(pk->version, COOP_VERSION) != 0) reason = REJECT_VERSION;
+            else if (pk->passwordHash != HashPassword(s_lobby, s_settings.password)) reason = REJECT_PASSWORD;
+            else if (!p->welcomed && welcomed >= kMaxPlayers) reason = REJECT_FULL;
+            if (reason) {
+                PktReject rj{ { kMagic, kProto, PKT_REJECT }, reason };
+                SendTo(s, from, &rj, sizeof(rj), kSendReliable);
+                Log("Session: refused a player (reason %d)", reason);
+            } else {
+                if (!p->welcomed) Log("Session: welcomed a player");
+                p->welcomed = true;
+                PktHeader w{ kMagic, kProto, PKT_WELCOME };
+                SendTo(s, from, &w, sizeof(w), kSendReliable);
+            }
+            continue;
+        }
+        if (h->type == PKT_WELCOME && !s_isHost && p->isHost && s_state == SessionState::Handshake) {
+            for (auto& q : s_players) q.welcomed = true;   // the host vouches for everyone it lets in
+            SetStatus(SessionState::InLobby, "In a co-op session");
+            continue;
+        }
+        if (h->type == PKT_REJECT && !s_isHost && p->isHost && size == sizeof(PktReject)) {
+            uint8_t r = ((PktReject*)buf)->reason;
+            SessionLeave();
+            SetStatus(SessionState::Failed, r == REJECT_PASSWORD ? "Wrong password." :
+                                            r == REJECT_FULL ? "That session is full (4 players)." :
+                                            "The host has a different co-op mod version.");
+            continue;
+        }
+        if (!p->welcomed && !p->isHost) continue;                       // no game data from unchecked players
         if ((h->type == PKT_PING || h->type == PKT_PONG) && size == sizeof(PktPing)) {
             PktPing* pk = (PktPing*)buf;
             if (h->type == PKT_PING) { pk->h.type = PKT_PONG; SendTo(s, from, pk, sizeof(*pk)); }
@@ -215,36 +353,69 @@ void SessionTick() {
         join = s_pendingJoin; s_pendingJoin = 0;
         reqs.swap(s_p2pRequests);
     }
-    if (join) {
-        if (s_lobby) SessionLeave();
-        s_pendingCall = s->JoinLobby(s->mm, join);
-        SetStatus(SessionState::Joining, "Joining a friend's session...");
-    }
+    if (join) SessionJoin(join, "");
     PollCallResult(s);
-    if (s_state != SessionState::InLobby) return;
+    PollLobbyList(s);
+    if (s_state != SessionState::InLobby && s_state != SessionState::Handshake) return;
 
     for (uint64_t id : reqs) if (FindPlayer(id)) s->AcceptP2PSessionWithUser(s->net, id);
     DWORD now = GetTickCount();
     if (now - s_lastRefresh > 1000) { s_lastRefresh = now; RefreshMembers(s); }
     ReadPackets(s);
-    if (now - s_lastPing > 500) {
+    if (s_state == SessionState::Handshake && !s_waitingForPassword) {
+        if (now - s_lastHello > 1000) { s_lastHello = now; SendHello(s); }
+        if (now - s_handshakeStart > 15000) {
+            SessionLeave();
+            SetStatus(SessionState::Failed, "The host didn't answer. They may not have the co-op mod running.");
+            return;
+        }
+    }
+    if (s_state == SessionState::InLobby && now - s_lastPing > 500) {
         s_lastPing = now;
         PktPing pk{ { kMagic, kProto, PKT_PING }, ++s_seq, now };
-        for (auto& p : s_players) if (!p.isLocal) SendTo(s, p.steamId, &pk, sizeof(pk));
+        for (auto& p : s_players) if (!p.isLocal && p.welcomed) SendTo(s, p.steamId, &pk, sizeof(pk));
     }
 }
 
-void SessionHost() {
+static int SteamLobbyType(LobbyVisibility v) {
+    return v == LobbyVisibility::Public ? 2 : v == LobbyVisibility::FriendsOnly ? 1 : 0;
+}
+
+void SessionHost(const LobbySettings& settings) {
     SteamApi* s = Steam();
     if (!s || s_state == SessionState::Creating || s_state == SessionState::Joining) return;
     if (s_lobby) SessionLeave();
-    s_pendingCall = s->CreateLobby(s->mm, 1 /* friends only */, kMaxPlayers);
+    s_settings = settings;
+    if (s_settings.name.empty()) s_settings.name = std::string(SteamPersonaName()) + "'s game";
+    s_pendingCall = s->CreateLobby(s->mm, SteamLobbyType(s_settings.visibility), kMaxPlayers);
     SetStatus(SessionState::Creating, "Creating a co-op session...");
 }
+
+void SessionApplySettings(const LobbySettings& settings) {
+    SteamApi* s = Steam();
+    s_settings = settings;
+    if (s_settings.name.empty()) s_settings.name = std::string(SteamPersonaName()) + "'s game";
+    if (!s || !s_isHost || !s_lobby) return;
+    s->SetLobbyType(s->mm, s_lobby, SteamLobbyType(s_settings.visibility));
+    WriteLobbyData(s);
+    Log("Session: lobby settings changed");
+}
+
+LobbySettings SessionGetSettings() { return s_settings; }
 
 void SessionInviteFriends() {
     SteamApi* s = Steam();
     if (s && s_lobby) s->ActivateGameOverlayInviteDialog(s->friends, s_lobby);
+}
+
+void SessionJoin(uint64_t lobby, const std::string& password) {
+    SteamApi* s = Steam();
+    if (!s || !lobby || lobby == s_lobby) return;
+    if (s_lobby) SessionLeave();
+    s_joinPassword = password;
+    s_waitingForPassword = false;
+    s_pendingCall = s->JoinLobby(s->mm, lobby);
+    SetStatus(SessionState::Joining, "Joining a session...");
 }
 
 void SessionLeave() {
@@ -256,10 +427,50 @@ void SessionLeave() {
     }
     s_lobby = 0;
     s_pendingCall = 0;
+    s_isHost = false;
+    s_waitingForPassword = false;
     s_players.clear();
     SetStatus(SessionState::Offline, "Not in a co-op session");
 }
 
+void SessionRefreshLobbyList() {
+    SteamApi* s = Steam();
+    if (!s || s_listCall) return;
+    // Friends' sessions (friends-only lobbies don't show up in the public search).
+    s_friendLobbies.clear();
+    int n = s->GetFriendCount(s->friends, 4 /* immediate friends */);
+    for (int i = 0; i < n; ++i) {
+        uint64_t f = s->GetFriendByIndex(s->friends, i, 4);
+        FriendGameInfo_t g{};
+        if (s->GetFriendGamePlayed(s->friends, f, &g) && (g.gameId & 0xFFFFFF) == kBioShockAppId && g.lobby) {
+            s->RequestLobbyData(s->mm, g.lobby);
+            s_friendLobbies.push_back(g.lobby);
+        }
+    }
+    // Public sessions anywhere in the world, running this mod.
+    s->AddRequestLobbyListStringFilter(s->mm, "game", kGameTag, 0 /* equal */);
+    s->AddRequestLobbyListDistanceFilter(s->mm, 3 /* worldwide */);
+    s->AddRequestLobbyListResultCountFilter(s->mm, 50);
+    s_listCall = s->RequestLobbyList(s->mm);
+}
+
+bool SessionLobbyListBusy() { return s_listCall != 0; }
+std::vector<LobbyListing> SessionLobbyList() {
+    std::vector<LobbyListing> out;
+    for (auto& l : s_list) if (!l.name.empty() && l.lobby != s_lobby) out.push_back(l);
+    return out;
+}
+
+bool SessionWaitingForPassword() { return s_waitingForPassword; }
+void SessionSubmitPassword(const std::string& pw) {
+    s_joinPassword = pw;
+    s_waitingForPassword = false;
+    s_lastHello = 0;
+    s_handshakeStart = GetTickCount();
+    SetStatus(SessionState::Handshake, "Connecting to the host...");
+}
+
 SessionState SessionGetState() { return s_state; }
 const char* SessionStatusText() { return s_status; }
+bool SessionIsHost() { return s_isHost; }
 std::vector<PlayerInfo> SessionPlayers() { return s_players; }
