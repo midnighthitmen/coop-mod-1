@@ -436,6 +436,8 @@ void WorldTick() {
         else ++it;
     }
 
+    { std::vector<void*> ga; for (auto& g : s_ghosts) if (GhostAlive(g.second)) ga.push_back(g.second.actor); BodySetGhosts(ga); }
+
     // ---- camera snapshot for the overlay ----
     CameraView cam;
     if (pawn) {
@@ -489,8 +491,8 @@ void WorldTestGather() {
     ApplyGather(pc, pawn, g, 1);
 }
 
-void WorldSetWalker(float speed) {
-    s_walkerSpeed = speed; s_walkerCenterSet = false;
+void WorldSetWalker(float speed, float startDeg) {
+    s_walkerSpeed = speed; s_walkerCenterSet = false; s_walkerAngle = startDeg * kPi / 180.0f;
     if (speed <= 0) {
         auto it = s_ghosts.find(kWalkerId);
         if (it != s_ghosts.end()) { if (GhostAlive(it->second)) GhostDestroy(it->second.actor); s_ghosts.erase(it); }

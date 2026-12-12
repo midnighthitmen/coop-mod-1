@@ -9,7 +9,8 @@ Players connect through Steam and invite friends from the Steam friends list.
 
 ## Install / uninstall
 1. Close the game.
-2. Copy `dinput8.dll` into `steamapps\common\BioShock Remastered\Build\Final` (the folder with `BioshockHD.exe`).
+2. Copy `dinput8.dll` and the `coop` folder (it holds `jack.jbm`, the player model) into
+   `steamapps\common\BioShock Remastered\Build\Final` (the folder with `BioshockHD.exe`).
 3. Start the game. A small "BioShock Co-op" box shows in the top-left corner. Press **F10** for the co-op menu.
 
 Uninstall: delete `dinput8.dll` and the `coop` folder from `Build\Final`.
@@ -17,8 +18,8 @@ Uninstall: delete `dinput8.dll` and the `coop` folder from `Build\Final`.
 ## How it works
 Every player runs their own copy of the game world. The mod keeps the worlds together:
 - **Lobbies:** host (public, friends only or password), invite Steam friends, or find a game in the lobby list.
-- **Seeing each other:** every other player is shown as a stand-in body (one of BioShock's splicer models) that
-  walks, runs and idles, with their Steam name and distance above their head, visible through walls, plus an
+- **Seeing each other:** every other player is shown as Jack - our own model (dark knit sweater, slacks, chain
+  tattoos on the wrists), moved by the game's own walk/run/idle animations - with their Steam name and distance above their head, visible through walls, plus an
   arrow on the screen edge when they are off screen.
 - **Starting together:** when the host starts a new game, everyone starts it (the intro plays for everyone).
   When the host loads a save or someone joins later, the host's game is saved, sent to them and loaded.
@@ -41,7 +42,8 @@ Every player runs their own copy of the game world. The mod keeps the worlds tog
 - Each game still runs its own enemy brains: during a fight an enemy can be in a slightly different spot in
   each player's game. Turrets, cameras and alarm robots aren't shared yet (each player's own turrets shoot
   only at them).
-- Stand-in bodies use the splicer models each level has loaded; there is no Jack model yet.
+- Jack is a first version: no weapon in his hands yet, and he uses the splicers' animations (so he walks a bit like
+  them). Without `coop\jack.jbm` the old stand-in splicer body is shown instead.
 - The co-op menu is an overlay (F10), not part of the game's own menu yet.
 
 See `docs/analysis_and_plan.md` for the design and the roadmap.

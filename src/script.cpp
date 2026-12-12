@@ -268,7 +268,7 @@ void DevCommandsPoll() {
             if (sp != std::string::npos) { std::string pk = a.substr(0, sp), c = a.substr(sp + 1); RunOnGameThread([pk, c] { GhostDevSetClass(pk.c_str(), c.c_str()); }); }
             continue;
         }
-        if (l.rfind(L"!walker ", 0) == 0) { float sp = (float)_wtof(l.c_str() + 8); RunOnGameThread([sp] { WorldSetWalker(sp); }); continue; }
+        if (l.rfind(L"!walker ", 0) == 0) { float sp = 0, ang = 0; swscanf(l.c_str() + 8, L"%f %f", &sp, &ang); RunOnGameThread([sp, ang] { WorldSetWalker(sp, ang); }); continue; }
         if (l.rfind(L"!travel ", 0) == 0) { std::string u(l.begin() + 8, l.end()); RunOnGameThread([u] { WorldTestTravel(u.c_str(), true); }); continue; }
         if (l.rfind(L"!script ", 0) == 0) { std::string a(l.begin() + 8, l.end()); RunOnGameThread([a] { WorldTestScript(a.c_str()); }); continue; }
         if (l == L"!volumes") { RunOnGameThread([] { WorldDevVolumes(nullptr); }); continue; }

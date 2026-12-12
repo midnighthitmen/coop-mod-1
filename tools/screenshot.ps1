@@ -1,5 +1,5 @@
 # Dev: screenshot of the BioShock window -> path given as first argument
-param([string]$Out)
+param([string]$Out, [string]$Crop = "")   # Crop: "x,y,w,h" as fractions of the window -> full-resolution cut-out
 Add-Type -AssemblyName System.Drawing
 Add-Type @"
 using System; using System.Runtime.InteropServices;
@@ -14,6 +14,12 @@ $w = $r.R - $r.L; $hgt = $r.B - $r.T
 $bmp = New-Object System.Drawing.Bitmap $w, $hgt
 $g = [System.Drawing.Graphics]::FromImage($bmp)
 $g.CopyFromScreen($r.L, $r.T, 0, 0, $bmp.Size)
-$small = New-Object System.Drawing.Bitmap $bmp, ([int]($w/2)), ([int]($hgt/2))
-$small.Save($Out, [System.Drawing.Imaging.ImageFormat]::Png)
+if ($Crop) {
+  $c = $Crop.Split(',') | ForEach-Object { [double]$_ }
+  $rect = New-Object System.Drawing.Rectangle ([int]($c[0]*$w)), ([int]($c[1]*$hgt)), ([int]($c[2]*$w)), ([int]($c[3]*$hgt))
+  $bmp.Clone($rect, $bmp.PixelFormat).Save($Out, [System.Drawing.Imaging.ImageFormat]::Png)
+} else {
+  $small = New-Object System.Drawing.Bitmap $bmp, ([int]($w/2)), ([int]($hgt/2))
+  $small.Save($Out, [System.Drawing.Imaging.ImageFormat]::Png)
+}
 "saved $Out ($w x $hgt)"

@@ -169,7 +169,16 @@ Little Sisters and scripted sequences will need one-by-one work.
   GetHighBoneNameFromIndex/Parent + GetBoneCoords (FNames carry a number: Bip01_Spine#2 etc - pass the full FName).
   Rest pose = before any animation plays (A-pose, arms ~23 deg down). Plan: our own Jack mesh with its own skeleton
   (same bone names), retargeted at run time by world-space rotation deltas from the game's rest pose -> no game data
-  shipped. Stick-figure test lines up exactly with the splicer. Next: Jack model in Blender (needs reference pictures).
+  shipped. Stick-figure test lines up exactly with the splicer.
+- 2026-12-12: v0.11.0 Jack body. tools/jack (Blender 5.3, background) builds our own model from code: lofted
+  cross-sections, 52 bones named like the game's Biped, our own proportions near the game's, A-pose palms down;
+  face painted into a 1024x512 picture (lat-long head UVs), hair = a shell that sinks inside the head where there
+  is no hair (clean hairline). File assets/jack.jbm (v2: bones, 44-byte vertices, triangles, RGBA face picture),
+  installed to coop\jack.jbm. Runtime: a hidden probe copy of the stand-in measures its resting pose (per model);
+  each frame our bones turn by the stand-in bones' world-space change from rest, positions follow our skeleton
+  from the pelvis; GPU skinning; light = the scene picture around the body (512x512 copy + mips, average +
+  per-direction), knit pattern on the sweater. The stand-in is hidden only while Jack is drawn (fallback: stand-in).
+  User chose the dark sweater (like Jack's arms in BioShock 1).
 
 ## Linux (Bazzite)
 The game runs through Proton. A proxy DLL works there too with the Steam launch option

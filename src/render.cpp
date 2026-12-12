@@ -380,14 +380,16 @@ struct StateBackup {
     }
 };
 
+static void DrawSkinned(const RCamera& cam, const std::vector<RBody>& bodies);
 static void DrawBodies() {
     RCamera cam; std::vector<RBody> bodies;
     { std::lock_guard<std::mutex> l(s_frameMx); cam = s_nextCam; bodies = s_nextBodies; }
     if (!cam.ok || bodies.empty() || !CreateGfx()) return;
+    DrawSkinned(cam, bodies);
     static std::vector<Vtx> verts; verts.clear();
     const float orange[3] = { 0.9f, 0.35f, 0.08f }, blue[3] = { 0.1f, 0.4f, 0.9f };
     for (auto& b : bodies)
-        for (size_t i = 0; i < b.bones.size() && verts.size() + 36 < kMaxVerts; ++i) {
+        for (size_t i = 0; b.skin.empty() && i < b.bones.size() && verts.size() + 36 < kMaxVerts; ++i) {
             int p = i < b.parents.size() ? b.parents[i] : -1;
             if (p >= 0 && p < (int)b.bones.size()) AddBox(verts, b.bones[p].o, b.bones[i].o, 1.2f, (i % 2) ? orange : blue);
             RVec tip{ b.bones[i].o.x + b.bones[i].x.x * 3, b.bones[i].o.y + b.bones[i].x.y * 3, b.bones[i].o.z + b.bones[i].x.z * 3 };
@@ -410,5 +412,222 @@ static void DrawBodies() {
     s_ctx->GSSetShader(nullptr, nullptr, 0); s_ctx->HSSetShader(nullptr, nullptr, 0); s_ctx->DSSetShader(nullptr, nullptr, 0);
     s_ctx->VSSetConstantBuffers(0, 1, &s_cb); s_ctx->PSSetConstantBuffers(0, 1, &s_cb);
     s_oDraw(s_ctx, (UINT)verts.size(), 0);
+    st.Restore(s_ctx);
+}
+
+// ---------------------------------------------------------------- our player model ------------------------------
+// coop\jack.jbm (made by tools/jack): bones (name, parent, bind position), vertices (position, normal, uv, sRGB colour
+// with alpha 0 = "use the face picture", 4 bones + weights), triangles, the face picture (RGBA).
+struct MVtx { float p[3], n[3], uv[2]; unsigned char c[4], b[4], w[4]; };
+static_assert(sizeof(MVtx) == 44, "model vertex");
+static std::mutex s_modelMx;
+static bool s_modelLoaded = false;
+static RModelInfo s_info;
+static std::vector<MVtx> s_mv; static std::vector<uint32_t> s_mi; static std::vector<unsigned char> s_tex; static UINT s_texW = 0, s_texH = 0;
+
+static void LoadModel() {
+    std::lock_guard<std::mutex> l(s_modelMx);
+    if (s_modelLoaded) return;
+    s_modelLoaded = true;
+    wchar_t path[MAX_PATH]; swprintf_s(path, L"%sjack.jbm", ModFolder());
+    FILE* f = _wfopen(path, L"rb");
+    if (!f) { Log("Render: no player model (coop\\jack.jbm) - the stand-in bodies stay"); return; }
+    bool ok = false;
+    do {
+        char magic[4]; uint32_t ver = 0, nb = 0, nv = 0, ni = 0;
+        if (fread(magic, 1, 4, f) != 4 || memcmp(magic, "JBM1", 4) || fread(&ver, 4, 1, f) != 1 || ver != 2) break;
+        if (fread(&nb, 4, 1, f) != 1 || nb == 0 || nb > 64) break;
+        RModelInfo info;
+        bool bad = false;
+        for (uint32_t i = 0; i < nb && !bad; ++i) {
+            char name[33] = {}; int32_t parent; float p[3];
+            if (fread(name, 1, 32, f) != 32 || fread(&parent, 4, 1, f) != 1 || fread(p, 4, 3, f) != 3) { bad = true; break; }
+            if (parent >= (int32_t)i) bad = true;   // parents must come first
+            info.names.push_back(name); info.parents.push_back(parent); info.bind.push_back({ p[0], p[1], p[2] });
+        }
+        if (bad || fread(&nv, 4, 1, f) != 1 || nv == 0 || nv > 200000) break;
+        s_mv.resize(nv);
+        if (fread(s_mv.data(), sizeof(MVtx), nv, f) != nv) break;
+        for (auto& v : s_mv) for (int k = 0; k < 4; ++k) if (v.b[k] >= nb) v.b[k] = 0;
+        if (fread(&ni, 4, 1, f) != 1 || ni == 0 || ni > 1000000 || ni % 3) break;
+        s_mi.resize(ni);
+        if (fread(s_mi.data(), 4, ni, f) != ni) break;
+        for (auto i : s_mi) if (i >= nv) { bad = true; break; }
+        if (bad || fread(&s_texW, 4, 1, f) != 1 || fread(&s_texH, 4, 1, f) != 1 || s_texW == 0 || s_texH == 0 || s_texW > 4096 || s_texH > 4096) break;
+        s_tex.resize((size_t)s_texW * s_texH * 4);
+        if (fread(s_tex.data(), 1, s_tex.size(), f) != s_tex.size()) break;
+        info.ok = true;
+        s_info = info;
+        ok = true;
+        Log("Render: player model loaded (%u bones, %u points, %u triangles, face picture %ux%u)", nb, nv, ni / 3, s_texW, s_texH);
+    } while (false);
+    fclose(f);
+    if (!ok) { Log("Render: coop\\jack.jbm is damaged or from another version - the stand-in bodies stay"); s_mv.clear(); s_mi.clear(); s_tex.clear(); }
+}
+
+RModelInfo RenderModelInfo() { LoadModel(); std::lock_guard<std::mutex> l(s_modelMx); return s_info; }
+
+struct SkinCB { float vp[4][4]; float camPos[4], camRight[4], camUp[4], params[4]; };
+static ID3D11VertexShader* s_svs = nullptr; static ID3D11PixelShader* s_sps = nullptr; static ID3D11InputLayout* s_slayout = nullptr;
+static ID3D11Buffer *s_svb = nullptr, *s_sib = nullptr, *s_scb = nullptr, *s_bonecb = nullptr;
+static ID3D11ShaderResourceView* s_faceSrv = nullptr;
+static ID3D11Texture2D* s_env = nullptr; static ID3D11ShaderResourceView* s_envSrv = nullptr;
+static ID3D11SamplerState* s_samp = nullptr;
+static bool s_skinFailed = false;
+constexpr int kEnvSize = 512;
+
+static const char* kSkinShader = R"(
+cbuffer C : register(b0) { float4 r0; float4 r1; float4 r2; float4 r3; float4 camPos; float4 camRight; float4 camUp; float4 params; };
+cbuffer B : register(b1) { float4 bones[192]; };
+Texture2D face : register(t0); Texture2D env : register(t1); SamplerState lin : register(s0);
+struct VI { float3 p : POSITION; float3 n : NORMAL; float2 uv : TEXCOORD0; float4 c : COLOR; uint4 b : BLENDINDICES; float4 w : BLENDWEIGHT; };
+struct VO { float4 pos : SV_Position; float3 n : NORMAL; float2 uv : TEXCOORD0; float4 c : COLOR; float3 wp : TEXCOORD1; float3 mp : TEXCOORD2; };
+float3 Xf(uint i, float4 p) { return float3(dot(bones[i * 3], p), dot(bones[i * 3 + 1], p), dot(bones[i * 3 + 2], p)); }
+VO vs(VI i) {
+    VO o;
+    float4 p = float4(i.p, 1), n = float4(i.n, 0);
+    float3 wp = 0, wn = 0;
+    [unroll] for (int k = 0; k < 4; ++k) { wp += i.w[k] * Xf(i.b[k], p); wn += i.w[k] * Xf(i.b[k], n); }
+    float4 h = float4(wp, 1);
+    o.pos = float4(dot(r0, h), dot(r1, h), dot(r2, h), dot(r3, h));
+    o.n = wn; o.uv = i.uv; o.c = i.c; o.wp = wp; o.mp = i.p;
+    return o;
+}
+float3 Lin(float3 c) { return pow(max(c, 0), 2.2); }
+float4 ps(VO i) : SV_Target {
+    float3 n = normalize(i.n);
+    float3 albedo = i.c.a < 0.5 ? face.Sample(lin, i.uv).rgb : Lin(i.c.rgb);
+    // knitted wool: fine stitch rows (alpha 250), ribbing on cuffs/collar/hem (251); drawn from the model's own shape so
+    // the pattern moves with the body
+    float a = i.c.a * 255;
+    if (a > 249.5 && a < 251.5) {
+        float3 p = i.mp;
+        float stitch = sin(p.z * 5.0 + sin((p.x + p.y) * 2.6) * 1.2) * sin((p.x - p.y) * 2.6 + p.z * 0.7);
+        float rib = sin((p.x + p.y * 1.3) * 7.0) * (a > 250.5 ? 1 : 0);
+        albedo *= 1 + 0.10 * stitch + 0.14 * rib;
+    }
+    // light from what is around the body on screen: the average of the surroundings, a bit more from the side the
+    // surface faces (left/right/up/down), so a dark corridor gives a dark body and a lit room a lit one
+    float3 avg = env.SampleLevel(lin, float2(0.5, 0.5), 9).rgb;
+    float2 d = float2(dot(n, camRight.xyz), -dot(n, camUp.xyz));
+    float3 dir = env.SampleLevel(lin, 0.5 + 0.3 * d, 7).rgb;
+    float3 toCam = normalize(camPos.xyz - i.wp);
+    float facing = saturate(dot(n, toCam));
+    float hemi = 0.8 + 0.2 * n.z;   // Rapture's lights are mostly overhead
+    float3 light = lerp(avg, dir, 0.8) * params.x * (0.4 + 0.6 * facing) * hemi + params.y;
+    float rim = pow(1 - facing, 3) * 0.25;
+    return float4(albedo * light + avg * rim * params.x * 0.3, 1);
+}
+)";
+
+static bool CreateSkinGfx() {
+    if (s_svs) return true;
+    if (s_skinFailed) return false;
+    s_skinFailed = true;
+    LoadModel();
+    std::lock_guard<std::mutex> l(s_modelMx);
+    if (!s_info.ok) return false;
+    ID3DBlob *vsb = nullptr, *psb = nullptr, *err = nullptr;
+    if (FAILED(D3DCompile(kSkinShader, strlen(kSkinShader), "coop_skin", nullptr, nullptr, "vs", "vs_4_0", 0, 0, &vsb, &err)) ||
+        FAILED(D3DCompile(kSkinShader, strlen(kSkinShader), "coop_skin", nullptr, nullptr, "ps", "ps_4_0", 0, 0, &psb, &err))) {
+        Log("Render: model shader compile failed: %s", err ? (const char*)err->GetBufferPointer() : "?");
+        if (err) err->Release(); if (vsb) vsb->Release(); return false;
+    }
+    D3D11_INPUT_ELEMENT_DESC el[] = {
+        { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+        { "NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+        { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 24, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+        { "COLOR", 0, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 32, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+        { "BLENDINDICES", 0, DXGI_FORMAT_R8G8B8A8_UINT, 0, 36, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+        { "BLENDWEIGHT", 0, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 40, D3D11_INPUT_PER_VERTEX_DATA, 0 } };
+    bool ok = SUCCEEDED(s_dev->CreateVertexShader(vsb->GetBufferPointer(), vsb->GetBufferSize(), nullptr, &s_svs)) &&
+              SUCCEEDED(s_dev->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, &s_sps)) &&
+              SUCCEEDED(s_dev->CreateInputLayout(el, 6, vsb->GetBufferPointer(), vsb->GetBufferSize(), &s_slayout));
+    vsb->Release(); psb->Release();
+    D3D11_BUFFER_DESC bd{}; D3D11_SUBRESOURCE_DATA sd{};
+    bd.Usage = D3D11_USAGE_IMMUTABLE; bd.BindFlags = D3D11_BIND_VERTEX_BUFFER; bd.ByteWidth = (UINT)(s_mv.size() * sizeof(MVtx)); sd.pSysMem = s_mv.data();
+    ok = ok && SUCCEEDED(s_dev->CreateBuffer(&bd, &sd, &s_svb));
+    bd.BindFlags = D3D11_BIND_INDEX_BUFFER; bd.ByteWidth = (UINT)(s_mi.size() * 4); sd.pSysMem = s_mi.data();
+    ok = ok && SUCCEEDED(s_dev->CreateBuffer(&bd, &sd, &s_sib));
+    bd.Usage = D3D11_USAGE_DYNAMIC; bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE; bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    bd.ByteWidth = sizeof(SkinCB); ok = ok && SUCCEEDED(s_dev->CreateBuffer(&bd, nullptr, &s_scb));
+    bd.ByteWidth = 192 * 16; ok = ok && SUCCEEDED(s_dev->CreateBuffer(&bd, nullptr, &s_bonecb));
+    D3D11_TEXTURE2D_DESC td{}; td.Width = s_texW; td.Height = s_texH; td.MipLevels = 1; td.ArraySize = 1; td.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_IMMUTABLE; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA tsd{ s_tex.data(), s_texW * 4, 0 };
+    ID3D11Texture2D* ft = nullptr;
+    ok = ok && SUCCEEDED(s_dev->CreateTexture2D(&td, &tsd, &ft)) && SUCCEEDED(s_dev->CreateShaderResourceView(ft, nullptr, &s_faceSrv));
+    if (ft) ft->Release();
+    D3D11_TEXTURE2D_DESC ed{}; ed.Width = ed.Height = kEnvSize; ed.MipLevels = 0; ed.ArraySize = 1; ed.Format = DXGI_FORMAT_R11G11B10_FLOAT;
+    ed.SampleDesc.Count = 1; ed.Usage = D3D11_USAGE_DEFAULT; ed.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET; ed.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+    ok = ok && SUCCEEDED(s_dev->CreateTexture2D(&ed, nullptr, &s_env)) && SUCCEEDED(s_dev->CreateShaderResourceView(s_env, nullptr, &s_envSrv));
+    D3D11_SAMPLER_DESC sa{}; sa.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR; sa.AddressU = sa.AddressV = sa.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP; sa.MaxLOD = D3D11_FLOAT32_MAX;
+    ok = ok && SUCCEEDED(s_dev->CreateSamplerState(&sa, &s_samp));
+    if (!ok) { Log("Render: could not set up the player model for drawing"); return false; }
+    s_skinFailed = false;
+    s_tex.clear(); s_tex.shrink_to_fit();
+    Log("Render: player model ready to draw");
+    return true;
+}
+
+static void DrawSkinned(const RCamera& cam, const std::vector<RBody>& bodies) {
+    bool any = false; for (auto& b : bodies) any |= !b.skin.empty();
+    if (!any || !CreateSkinGfx()) return;
+    int nb = (int)s_info.names.size();
+    ID3D11Resource* sceneRes = nullptr; s_sceneRtvRef->GetResource(&sceneRes);
+    StateBackup st; memset(&st, 0, sizeof(st)); st.Save(s_ctx);
+    ID3D11ShaderResourceView* oldSrv[2] = {}; s_ctx->PSGetShaderResources(0, 2, oldSrv);
+    ID3D11SamplerState* oldSamp = nullptr; s_ctx->PSGetSamplers(0, 1, &oldSamp);
+    ID3D11Buffer* oldCb1 = nullptr; s_ctx->VSGetConstantBuffers(1, 1, &oldCb1);
+    SkinCB cb{}; ViewProj(cam, (float)s_sceneW / (float)s_sceneH, cb.vp);
+    cb.camPos[0] = cam.loc.x; cb.camPos[1] = cam.loc.y; cb.camPos[2] = cam.loc.z;
+    float sx = 1.0f / sqrtf(cb.vp[0][0] * cb.vp[0][0] + cb.vp[0][1] * cb.vp[0][1] + cb.vp[0][2] * cb.vp[0][2]);
+    float sy = 1.0f / sqrtf(cb.vp[1][0] * cb.vp[1][0] + cb.vp[1][1] * cb.vp[1][1] + cb.vp[1][2] * cb.vp[1][2]);
+    for (int k = 0; k < 3; ++k) { cb.camRight[k] = cb.vp[0][k] * sx; cb.camUp[k] = cb.vp[1][k] * sy; }
+    cb.params[0] = 2.6f;    // how strongly the surroundings light the body
+    cb.params[1] = 0.004f;  // a tiny floor so it never turns pure black
+    D3D11_MAPPED_SUBRESOURCE m;
+    if (SUCCEEDED(s_ctx->Map(s_scb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) { memcpy(m.pData, &cb, sizeof(cb)); s_ctx->Unmap(s_scb, 0); }
+    for (auto& b : bodies) {
+        if ((int)b.skin.size() != nb * 12) continue;
+        // where the body is on screen -> copy the picture around it (before we draw it) for its lighting
+        float wx = b.skin[3], wy = b.skin[7], wz = b.skin[11];
+        float cx = cb.vp[0][0] * wx + cb.vp[0][1] * wy + cb.vp[0][2] * wz + cb.vp[0][3];
+        float cyy = cb.vp[1][0] * wx + cb.vp[1][1] * wy + cb.vp[1][2] * wz + cb.vp[1][3];
+        float cw = cb.vp[3][0] * wx + cb.vp[3][1] * wy + cb.vp[3][2] * wz + cb.vp[3][3];
+        int px = (int)s_sceneW / 2, py = (int)s_sceneH / 2;
+        if (cw > 1) { px = (int)((cx / cw * 0.5f + 0.5f) * s_sceneW); py = (int)((0.5f - cyy / cw * 0.5f) * s_sceneH); }
+        int half = kEnvSize / 2;
+        int x0 = px - half, y0 = py - half;
+        if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0;
+        if (x0 + kEnvSize > (int)s_sceneW) x0 = (int)s_sceneW - kEnvSize; if (y0 + kEnvSize > (int)s_sceneH) y0 = (int)s_sceneH - kEnvSize;
+        if (sceneRes && x0 >= 0 && y0 >= 0) {
+            D3D11_BOX box{ (UINT)x0, (UINT)y0, 0, (UINT)(x0 + kEnvSize), (UINT)(y0 + kEnvSize), 1 };
+            s_ctx->CopySubresourceRegion(s_env, 0, 0, 0, 0, sceneRes, 0, &box);
+            s_ctx->GenerateMips(s_envSrv);
+        }
+        float rows[192 * 4] = {};
+        memcpy(rows, b.skin.data(), b.skin.size() * 4);
+        if (SUCCEEDED(s_ctx->Map(s_bonecb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) { memcpy(m.pData, rows, sizeof(rows)); s_ctx->Unmap(s_bonecb, 0); }
+        s_oOMSetRT(s_ctx, 1, &s_sceneRtvRef, s_sceneDsvRef);
+        D3D11_VIEWPORT vp{ 0, 0, (float)s_sceneW, (float)s_sceneH, 0, 1 };
+        s_ctx->RSSetViewports(1, &vp); s_ctx->RSSetState(s_rs);
+        s_ctx->OMSetBlendState(s_bs, nullptr, 0xFFFFFFFF); s_ctx->OMSetDepthStencilState(s_dss, 0);
+        UINT stride = sizeof(MVtx), off = 0;
+        s_ctx->IASetInputLayout(s_slayout); s_ctx->IASetVertexBuffers(0, 1, &s_svb, &stride, &off);
+        s_ctx->IASetIndexBuffer(s_sib, DXGI_FORMAT_R32_UINT, 0); s_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        s_ctx->VSSetShader(s_svs, nullptr, 0); s_ctx->PSSetShader(s_sps, nullptr, 0);
+        s_ctx->GSSetShader(nullptr, nullptr, 0); s_ctx->HSSetShader(nullptr, nullptr, 0); s_ctx->DSSetShader(nullptr, nullptr, 0);
+        ID3D11Buffer* cbs[2] = { s_scb, s_bonecb };
+        s_ctx->VSSetConstantBuffers(0, 2, cbs); s_ctx->PSSetConstantBuffers(0, 1, &s_scb);
+        ID3D11ShaderResourceView* srv[2] = { s_faceSrv, s_envSrv };
+        s_ctx->PSSetShaderResources(0, 2, srv); s_ctx->PSSetSamplers(0, 1, &s_samp);
+        s_oDrawIndexed(s_ctx, (UINT)s_mi.size(), 0, 0);
+        ID3D11ShaderResourceView* none[2] = {}; s_ctx->PSSetShaderResources(0, 2, none);
+    }
+    s_ctx->PSSetShaderResources(0, 2, oldSrv); s_ctx->PSSetSamplers(0, 1, &oldSamp); s_ctx->VSSetConstantBuffers(1, 1, &oldCb1);
+    for (auto* p : oldSrv) if (p) p->Release();
+    if (oldSamp) oldSamp->Release(); if (oldCb1) oldCb1->Release();
+    if (sceneRes) sceneRes->Release();
     st.Restore(s_ctx);
 }
