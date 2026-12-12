@@ -17,3 +17,7 @@ void WorldTestTravel(const char* url, bool asIfFromHost);       // a fake player
 struct NameTag { std::string name; Vec3 head; bool sameLevel = true; };
 struct CameraView { bool valid = false; Vec3 loc; float pitch = 0, yaw = 0; float fovDeg = 90; };
 void WorldGetTags(CameraView& cam, std::vector<NameTag>& tags);
+
+bool WorldOnProcessEvent(void* obj, void* func, void* parms);   // every script call from the engine; true = don't run it
+void WorldTestScript(const char* label);   // dev: act as if another player set off this level script
+void WorldDevVolumes(const char* moveInto);   // dev

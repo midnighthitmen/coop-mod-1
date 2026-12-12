@@ -41,6 +41,7 @@ static void Pump() {
 static void __fastcall HookPE(void* self, void* /*edx*/, void* func, void* parms, void* result) {
     if (!s_gameThread) { s_gameThread = GetCurrentThreadId(); Log("Script: game thread is %lu", s_gameThread); }
     Pump();
+    if (GetCurrentThreadId() == s_gameThread && WorldOnProcessEvent(self, func, parms)) return;
     s_origPE(self, func, parms, result);
 }
 
@@ -265,6 +266,9 @@ void DevCommandsPoll() {
         }
         if (l.rfind(L"!walker ", 0) == 0) { float sp = (float)_wtof(l.c_str() + 8); RunOnGameThread([sp] { WorldSetWalker(sp); }); continue; }
         if (l.rfind(L"!travel ", 0) == 0) { std::string u(l.begin() + 8, l.end()); RunOnGameThread([u] { WorldTestTravel(u.c_str(), true); }); continue; }
+        if (l.rfind(L"!script ", 0) == 0) { std::string a(l.begin() + 8, l.end()); RunOnGameThread([a] { WorldTestScript(a.c_str()); }); continue; }
+        if (l == L"!volumes") { RunOnGameThread([] { WorldDevVolumes(nullptr); }); continue; }
+        if (l.rfind(L"!intovolume ", 0) == 0) { std::string a(l.begin() + 12, l.end()); RunOnGameThread([a] { WorldDevVolumes(a.c_str()); }); continue; }
         if (l == L"!synctest") { SyncDevLoopback(); continue; }
         if (l.rfind(L"!sleep ", 0) == 0) { Sleep(_wtoi(l.c_str() + 7) * 1000); continue; }   // dev: pause between commands
         if (l.rfind(L"!anim ", 0) == 0) {

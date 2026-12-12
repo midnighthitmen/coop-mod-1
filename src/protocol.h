@@ -14,7 +14,8 @@ enum : uint8_t {
     PKT_TRAVEL = 8,
     PKT_SYNC_REQ = 9,   // client -> host: "send me your game so I can join it"
     PKT_FILE_BEGIN = 10,// host -> client: a save file follows
-    PKT_FILE_CHUNK = 11,    // level change: client -> host ("I triggered a level change"), host -> everyone ("go here")
+    PKT_FILE_CHUNK = 11,
+    PKT_SCRIPT = 12,    // a level script (scripted sequence) a player set off: run it for everyone    // level change: client -> host ("I triggered a level change"), host -> everyone ("go here")
 };
 
 enum : uint8_t {
@@ -137,4 +138,37 @@ inline uint32_t Crc32(const unsigned char* d, size_t n) {
     uint32_t c = 0xFFFFFFFFu;
     for (size_t i = 0; i < n; ++i) { c ^= d[i]; for (int k = 0; k < 8; ++k) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1))); }
     return ~c;
+}
+
+// ---- level scripts ----
+#pragma pack(push, 1)
+struct ScriptMsg {
+    char level[32] = {};
+    char label[64] = {};      // the script's label in the level (designer-given, e.g. "BathySphereRiseScript")
+    char message[48] = {};    // message class that set it off (for the log and to block repeats)
+    Vec3 loc;                 // where the player who set it off is (cutscenes/boss fights gather everyone there)
+    uint16_t yaw = 0;
+    uint8_t cinematic = 0;    // the script locks movement / starts a cinematic
+};
+struct PktScript { PktHeader h; ScriptMsg m; };
+#pragma pack(pop)
+inline bool IdentSafe(const char* s, int maxLen) {
+    int n = 0;
+    for (; s[n]; ++n) {
+        char c = s[n];
+        if (n >= maxLen || !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-')) return false;
+    }
+    return n > 0;
+}
+inline PktScript EncodeScript(const ScriptMsg& m) { PktScript p; p.h = { kMagic, kProto, PKT_SCRIPT }; p.m = m; return p; }
+inline bool DecodeScript(const void* buf, uint32_t size, ScriptMsg& out) {
+    if (size != sizeof(PktScript)) return false;
+    PktScript p; memcpy(&p, buf, sizeof(p));
+    if (p.h.magic != kMagic || p.h.proto != kProto || p.h.type != PKT_SCRIPT) return false;
+    p.m.level[31] = 0; p.m.label[63] = 0; p.m.message[47] = 0;
+    if (!IdentSafe(p.m.level, 31) || !IdentSafe(p.m.label, 63) || !IdentSafe(p.m.message, 47)) return false;
+    const float* f = &p.m.loc.x;
+    for (int i = 0; i < 3; ++i) if (!(f[i] > -1e7f && f[i] < 1e7f)) return false;
+    out = p.m;
+    return true;
 }

@@ -86,6 +86,7 @@ static bool s_haveLocal = false;
 static std::vector<RemotePlayer> s_remotes;
 static std::vector<GatherMsg> s_gathersIn;
 static std::vector<TravelMsg> s_travelsIn;
+static std::vector<ScriptMsg> s_scriptsIn;
 static std::atomic<int> s_localSlot{ 0 };
 static std::atomic<bool> s_active{ false };
 struct Outgoing { bool toHostOnly; std::vector<unsigned char> bytes; };
@@ -362,6 +363,16 @@ static void ReadPackets(SteamApi* s) {
         }
         if (h->type == PKT_SYNC_REQ && s_isHost && size == sizeof(PktHeader)) { SyncOnRequest(from); continue; }
         if ((h->type == PKT_FILE_BEGIN || h->type == PKT_FILE_CHUNK) && !s_isHost && p->isHost) { SyncOnPacket(from, buf, size); continue; }
+        if (h->type == PKT_SCRIPT) {
+            ScriptMsg m;
+            if (!DecodeScript(buf, size, m)) continue;
+            if (s_isHost) {   // from a client: run it here and pass it on to the other clients
+                for (auto& q : s_players) if (!q.isLocal && q.welcomed && q.steamId != from) SendTo(s, q.steamId, buf, size, kSendReliable);
+            } else if (!p->isHost) continue;
+            std::lock_guard<std::mutex> l(s_gmx);
+            if (s_scriptsIn.size() < 64) s_scriptsIn.push_back(m);
+            continue;
+        }
         if (h->type == PKT_TRAVEL) {
             // from the host: everyone follows; from a client (to the host): the host goes there, then tells everyone
             TravelMsg t;
@@ -501,7 +512,7 @@ void SessionLeave() {
     s_isHost = false;
     s_waitingForPassword = false;
     s_players.clear();
-    { std::lock_guard<std::mutex> l(s_gmx); s_remotes.clear(); s_gathersIn.clear(); s_travelsIn.clear(); s_outQueue.clear(); }
+    { std::lock_guard<std::mutex> l(s_gmx); s_remotes.clear(); s_gathersIn.clear(); s_travelsIn.clear(); s_scriptsIn.clear(); s_outQueue.clear(); }
     SyncReset();
     SetStatus(SessionState::Offline, "Not in a co-op session");
 }
@@ -575,6 +586,20 @@ void SessionSendTravel(const TravelMsg& t) {
     if (!s_active || !TravelUrlSafe(t.url)) return;
     PktTravel pk = EncodeTravel(t);
     Queue(s_localSlot != 0, &pk, sizeof(pk));   // clients tell the host; the host tells everyone
+}
+
+void SessionSendScript(const ScriptMsg& m) {
+    if (!s_active) return;
+    PktScript pk = EncodeScript(m);
+    Queue(s_localSlot != 0, &pk, sizeof(pk));   // clients tell the host (it passes it on); the host tells everyone
+}
+
+bool SessionPopScript(ScriptMsg& out) {
+    std::lock_guard<std::mutex> l(s_gmx);
+    if (s_scriptsIn.empty()) return false;
+    out = s_scriptsIn.front();
+    s_scriptsIn.erase(s_scriptsIn.begin());
+    return true;
 }
 
 void SessionRequestSync() {

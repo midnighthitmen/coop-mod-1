@@ -75,4 +75,6 @@ bool SessionTakeRegather();                   // host: someone new arrived, send
 int SessionLocalSlot();
 void SessionSendTravel(const TravelMsg& t);   // client -> host, host -> everyone
 bool SessionPopTravel(TravelMsg& out);
-void SessionRequestSync();                    // client: ask the host for its game (save) to load                       // 0 = host, 1..3 = others
+void SessionRequestSync();
+void SessionSendScript(const ScriptMsg& m);
+bool SessionPopScript(ScriptMsg& out);                    // client: ask the host for its game (save) to load                       // 0 = host, 1..3 = others

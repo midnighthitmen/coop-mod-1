@@ -3,6 +3,7 @@
 #include <mutex>
 #include <deque>
 #include <map>
+#include <set>
 #include <cstdio>
 #include <cstring>
 #include "world.h"
@@ -149,6 +150,11 @@ static void JoinTick(const std::string& myLevel, bool traveling) {
     }
 }
 
+static void ApplyRemoteScript(void* pc, void* pawn, const ScriptMsg& m);
+static std::set<std::string> s_remoteDone;          // "label|MessageClass" run because of another player (this level)
+static std::map<std::string, void*> s_scriptByLabel; // this level's scripts
+static std::map<std::string, int> s_scriptIdx;
+static float Dist(const Vec3& a, const Vec3& b);
 // ---------- state ----------
 struct Ghost {
     void* actor = nullptr;
@@ -305,6 +311,7 @@ void WorldTick() {
     if (level != s_level) {
         ForgetGhosts("level changed");
         s_travelSeen.clear();
+        s_remoteDone.clear(); s_scriptByLabel.clear(); s_scriptIdx.clear();
         s_level = level;
         s_hadControl = false;
         if (!level.empty()) Log("World: now in level %s", level.c_str());
@@ -312,6 +319,7 @@ void WorldTick() {
     void* pawn = pc ? (void*)(uintptr_t)Rd<uint32_t>(pc, F.pawnOff) : nullptr;
     if (pc && !s_level.empty()) TravelTick(pc, s_level);
     JoinTick(s_level, !s_travelSeen.empty());
+    { ScriptMsg sm; while (SessionPopScript(sm)) ApplyRemoteScript(pc, pawn, sm); }
 
     // ---- my state ----
     PlayerState me;
@@ -482,4 +490,194 @@ void WorldTestTravel(const char* url, bool asIfFromHost) {
     if (!pc) return;
     if (asIfFromHost) { Log("World: travel test - pretending the host went to %s", url); s_travelFollowed = url; FollowTravel(pc, url); }
     else { Log("World: travel test - starting a level change to %s myself", url); FollowTravel(pc, url); }
+}
+
+// ---------- level scripts (scripted sequences, cutscenes, boss intros) ----------
+// When a player sets off a level script (walking into an area, using a switch...), the other games run the same
+// script (found by its label). Cutscenes/boss intros also bring the other players to the one who set it off.
+// A script that ran because of another player won't run again when this player sets off the same thing.
+struct ScriptRefs {
+    bool ok = false;
+    void *scriptCls = nullptr, *onMessage = nullptr, *beginState = nullptr, *execFromExec = nullptr, *trigMsg = nullptr;
+    int labelOff = -1, curMsgOff = -1, actionsOff = -1;
+    BoolProp enabled, executing;
+};
+static ScriptRefs SR;
+static bool s_runningRemote = false;
+
+static std::string NameAt(void* obj, int off) {
+    int idx = -1;
+    if (!obj || off <= 0 || !EngineRead((uintptr_t)obj + off, &idx, 4) || idx < 0 || idx >= EngineNameCount()) return "";
+    return EngineName(idx);
+}
+
+static bool InitScriptRefs() {
+    if (SR.ok) return true;
+    if (!EngineReady() || !InitFields()) return false;
+    SR.scriptCls = EngineFindClass("Scripting", "Script");
+    if (!SR.scriptCls) return false;
+    SR.onMessage = ScriptFindFunction(SR.scriptCls, "onMessage");
+    SR.execFromExec = ScriptFindFunction(SR.scriptCls, "executeFromExec");
+    SR.trigMsg = ScriptFindFunction(SR.scriptCls, "triggeringMessage");
+    for (int i = 0, n = EngineObjectCount(); i < n && !SR.beginState; ++i) {   // ExecuteScript state's BeginState
+        void* o = EngineObject(i);
+        if (o && EngineObjectName(o) == "BeginState" && EnginePath(o).find("ExecuteScript") != std::string::npos) SR.beginState = o;
+    }
+    SR.labelOff = EnginePropertyOffset(F.actor, "Label");
+    SR.curMsgOff = EnginePropertyOffset(SR.scriptCls, "currentMessage");
+    SR.actionsOff = EnginePropertyOffset(SR.scriptCls, "Actions");
+    SR.enabled = EngineBoolProperty(SR.scriptCls, "enabled");
+    SR.executing = EngineBoolProperty(SR.scriptCls, "bIsExecuting");
+    SR.ok = SR.onMessage && SR.beginState && SR.execFromExec && SR.trigMsg && SR.labelOff > 0;
+    static bool logged = false; if (SR.ok || !logged) { logged = true;
+    Log("World: level script sharing %s (onMessage %d, BeginState %d, executeFromExec %d, Label %d, currentMessage %d, Actions %d)",
+        SR.ok ? "ready" : "UNAVAILABLE", !!SR.onMessage, !!SR.beginState, !!SR.execFromExec, SR.labelOff, SR.curMsgOff, SR.actionsOff); }
+    return SR.ok;
+}
+
+static bool HasCinematic(void* script) {
+    struct { uintptr_t data; int num, max; } arr{};
+    if (SR.actionsOff <= 0 || !EngineRead((uintptr_t)script + SR.actionsOff, &arr, sizeof(arr)) || !arr.data || arr.num <= 0 || arr.num > 512) return false;
+    for (int i = 0; i < arr.num; ++i) {
+        uintptr_t a = 0; EngineRead(arr.data + i * 4, &a, 4);
+        if (!a) continue;
+        std::string c = EngineObjectName(EngineObjectClass((void*)a));
+        if (c == "ActionCinematicEnter" || c == "ActionDisablePlayerMovement" || c == "ActionPlayMovie") return true;
+    }
+    return false;
+}
+
+// Messages that only a player causes, and ones that also say who caused them (then it must be this player).
+static bool PlayerOnlyMessage(const std::string& c) {
+    static const char* k[] = { "MessageMoverPlayerBump", "MessageDoorButtonPressed", "MessageDoorKeypadUsed", "MessageKeypadContainerUsed",
+        "MessagePlayerUsedObject", "MessagePlayerUsedMachine", "MessagePlayerFinishedUsingMachine", "MessagePlayerFinishedUsingObject",
+        "MessageFuseReplaced", "MessagePlayerFinishedHacking", "MessageObjectPhotographed" };
+    for (auto* x : k) if (c == x) return true;
+    return false;
+}
+static bool InstigatorMessage(const std::string& c) {
+    static const char* k[] = { "MessageTriggerVolumeEnter", "MessageTriggerVolumeExit", "MessageTrigger", "MessageTriggerEnter",
+        "MessageTriggerExit", "MessageZoneEntered", "MessageZoneExited" };
+    for (auto* x : k) if (c == x) return true;
+    return false;
+}
+
+static void* LocalPawn() {
+    void* pc = LocalPlayerController();
+    return pc ? (void*)(uintptr_t)Rd<uint32_t>(pc, F.pawnOff) : nullptr;
+}
+
+static void OnScriptStarted(void* script) {
+    ScriptParams tp(SR.trigMsg);
+    void* msg = (tp.ok() && ScriptCall(script, SR.trigMsg, tp.data.data())) ? tp.get<void*>("ReturnValue") : nullptr;
+    std::string label = NameAt(script, SR.labelOff);
+    std::string cls = msg ? EngineObjectName(EngineObjectClass(msg)) : "none";
+    bool share = false; std::string who;
+    if (!s_runningRemote && msg && !label.empty()) {
+        if (PlayerOnlyMessage(cls)) share = true;
+        else if (InstigatorMessage(cls)) {
+            void* mc = EngineObjectClass(msg);
+            int io = EnginePropertyOffset(mc, "Instigator");   // names are stored once; Actor's "Instigator" came first
+            if (io <= 0) io = EnginePropertyOffset(mc, "instigator");
+            who = NameAt(msg, io);
+            void* pawn = LocalPawn();
+            std::string mine = pawn ? NameAt(pawn, SR.labelOff) : "";
+            share = !who.empty() && (who == mine || who == "Player" || who == "ShockPlayer");
+            if (!share) who += " vs mine " + mine;
+        }
+    }
+    bool cine = HasCinematic(script);
+    Log("World: script %s started by %s%s%s%s", label.c_str(), cls.c_str(), who.empty() ? "" : (" (" + who + ")").c_str(),
+        cine ? " [cutscene]" : "", s_runningRemote ? " [from another player]" : (share ? " -> sharing" : ""));
+    if (!share || !SessionActive()) return;
+    ScriptMsg m;
+    SetLevel(m.level, s_level.c_str());
+    strncpy(m.label, label.c_str(), sizeof(m.label) - 1);
+    strncpy(m.message, cls.c_str(), sizeof(m.message) - 1);
+    if (void* pawn = LocalPawn()) m.loc = Rd<Vec3>(pawn, F.locOff);
+    if (void* pc = LocalPlayerController()) m.yaw = (uint16_t)(Rd<Rot3>(pc, F.rotOff).yaw & 0xFFFF);
+    m.cinematic = cine ? 1 : 0;
+    if (IdentSafe(m.label, 63) && IdentSafe(m.message, 47)) SessionSendScript(m);
+}
+
+bool WorldOnProcessEvent(void* obj, void* func, void* parms) {
+    if (!SR.ok) { static DWORD last = 0; if (GetTickCount() - last > 2000) { last = GetTickCount(); InitScriptRefs(); } if (!SR.ok) return false; }
+    if (func == SR.beginState) { OnScriptStarted(obj); return false; }
+    if (func == SR.onMessage && !s_remoteDone.empty()) {
+        void* msg = nullptr; EngineRead((uintptr_t)parms, &msg, 4);
+        if (!msg) return false;
+        std::string key = NameAt(obj, SR.labelOff) + "|" + EngineObjectName(EngineObjectClass(msg));
+        if (s_remoteDone.count(key)) { Log("World: script %s already ran for another player - not running it again", key.c_str()); return true; }
+    }
+    return false;
+}
+
+static std::string StateName(void* o) {
+    static void* fn = ScriptFindFunction(EngineFindClass("Core", "Object"), "GetStateName");
+    ScriptParams p(fn);
+    if (!p.ok() || !ScriptCall(o, fn, p.data.data())) return "?";
+    return EngineName(p.get<int>("ReturnValue"));
+}
+
+static void* FindScript(const std::string& label) {
+    auto it = s_scriptByLabel.find(label);
+    if (it != s_scriptByLabel.end() && EngineObject(s_scriptIdx[label]) == it->second) return it->second;
+    for (int i = 0, n = EngineObjectCount(); i < n; ++i) {
+        void* o = EngineObject(i);
+        if (!o || !EngineIsA(o, SR.scriptCls) || !EngineIsInstance(o)) continue;
+        if (EngineLevelName(o) != s_level) continue;
+        if (NameAt(o, SR.labelOff) == label) { s_scriptByLabel[label] = o; s_scriptIdx[label] = i; return o; }
+    }
+    return nullptr;
+}
+
+static void ApplyRemoteScript(void* pc, void* pawn, const ScriptMsg& m) {
+    if (!SR.ok || !SameLevel(m.level, s_level.c_str())) { Log("World: another player set off script %s in %s (not my level)", m.label, m.level); return; }
+    void* script = FindScript(m.label);
+    if (!script) { Log("World: another player set off script %s - not found here", m.label); return; }
+    s_remoteDone.insert(std::string(m.label) + "|" + m.message);
+    if (m.cinematic && pawn && Dist(Rd<Vec3>(pawn, F.locOff), m.loc) > 1125) {   // > 15 m away: come along
+        GatherMsg g; g.id = 0xFFFE0000u + (++s_gatherId); SetLevel(g.level, s_level.c_str()); g.loc = m.loc; g.yaw = m.yaw;
+        Log("World: cutscene/boss fight %s started by another player - moving there", m.label);
+        ApplyGather(pc, pawn, g, SessionLocalSlot() > 0 ? SessionLocalSlot() : 1);
+    }
+    if (SR.enabled.ok() && !EngineReadBool(script, SR.enabled)) { Log("World: script %s is switched off here - skipped", m.label); return; }
+    if (SR.executing.ok() && EngineReadBool(script, SR.executing)) { Log("World: script %s is already running here", m.label); return; }
+    unsigned char none[16] = {};
+    s_runningRemote = true;
+    bool ok = ScriptCall(script, SR.execFromExec, none);
+    s_runningRemote = false;
+    Log("World: ran script %s for another player (%s; running now %d, state %s)", m.label, ok ? "ok" : "failed",
+        SR.executing.ok() ? (int)EngineReadBool(script, SR.executing) : -1, StateName(script).c_str());
+}
+
+void WorldTestScript(const char* label) {
+    ScriptMsg m; SetLevel(m.level, s_level.c_str()); strncpy(m.label, label, sizeof(m.label) - 1); strncpy(m.message, "MessageTriggerVolumeEnter", sizeof(m.message) - 1);
+    void* pawn = LocalPawn(); if (pawn) m.loc = Rd<Vec3>(pawn, F.locOff);
+    ApplyRemoteScript(LocalPlayerController(), pawn, m);
+}
+
+// Dev: list this level's trigger volumes (label + centre) to coop\volumes.txt, or move the player into one.
+void WorldDevVolumes(const char* moveInto) {
+    InitScriptRefs();
+    void* volCls = EngineFindClass("Engine", "Volume");
+    FILE* f = nullptr;
+    if (!moveInto) { wchar_t path[MAX_PATH]; swprintf_s(path, L"%svolumes.txt", ModFolder()); f = _wfopen(path, L"w"); }
+    for (int i = 0, n = EngineObjectCount(); i < n; ++i) {
+        void* o = EngineObject(i);
+        if (!o || !volCls || !EngineIsA(o, volCls) || !EngineIsInstance(o) || EngineLevelName(o) != s_level) continue;
+        std::string label = NameAt(o, SR.labelOff);
+        Vec3 c = Rd<Vec3>(o, F.locOff);
+        if (f) fprintf(f, "%s %s (%.0f, %.0f, %.0f)\n", EngineObjectName(EngineObjectClass(o)).c_str(), label.c_str(), c.x, c.y, c.z);
+        if (moveInto && label == moveInto) {
+            void* pawn = LocalPawn();
+            ScriptParams p(ScriptFindFunction(F.actor, "SetLocation"));
+            p.set<Vec3>("NewLocation", c);
+            bool ok = pawn && CallActor(pawn, "SetLocation", p) && p.get<int>("ReturnValue");
+            Log("World: dev - moved into volume %s at (%.0f, %.0f, %.0f): %s", moveInto, c.x, c.y, c.z, ok ? "ok" : "blocked");
+            return;
+        }
+    }
+    if (f) { fclose(f); Log("World: dev - wrote volumes.txt"); }
+    else Log("World: dev - volume %s not found", moveInto);
 }

@@ -449,7 +449,7 @@ static DWORD WINAPI ScanThread(LPVOID) {
     for (int tick = 1;; ++tick) {
         Sleep(1000);
         DevCommandsPoll();
-        if (tick % 3 == 0) WorldReport();   // dev check
+        if (tick % 60 == 0) WorldReport();   // position check once a minute
     }
     return 0;
 }
