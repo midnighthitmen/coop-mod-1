@@ -1,0 +1,41 @@
+# Jack rebuild plan (v2 model)
+
+Decisions by the user (2026-12-12):
+- **Sweater: cream / oatmeal cable-knit Aran roll-neck** (the official look; replaces the dark sweater).
+- **Face: BioShock 1 Jack** - broad square jaw, thick dark brows, brown eyes, short dark-brown side-parted hair.
+  Our own face (no copying the photo, the Burial at Sea model, or any real person's likeness).
+
+Handbooks this plan follows:
+- `jack_reference.md` - what Jack looks like (master reference; images in research/jack_refs, never published)
+- `01_art_fundamentals.md` - proportions, face, folds, value/colour, review tests
+- `02_modelling_sculpting.md` - topology templates, script "brushes", cloth, hair cards, eyes
+- `03_texturing_shading.md` - baking, 3D masks, skin/wool/leather, HLSL shading, budgets
+- `04_rigging_animation.md` - one continuous mesh, joint weights, twist/helper bones, foot IK, posture layer
+
+Rule for every stage: save a new numbered .blend; render the fixed comparison sheet (front / side / 3/4,
+grey clay + one-light + textured) next to the references; run the silhouette, squint, flip, greyscale and
+automated checks; change one thing at a time; show the sheet before moving on.
+
+## Stages
+
+1. **Proportion guide + reference boards** - 1.88 m, 7.5 heads, landmark table as data; reference image planes;
+   comparison-sheet renderer and automated checks (landmarks, symmetry, joint loops).
+2. **Base body as ONE continuous mesh** - ring-based limbs/torso (3-5 loops at elbows and knees, proper shoulder
+   and hip topology), hands with real fingers, fitted to the landmarks. Grey-clay review.
+3. **Head** - hand-designed face topology template (eye/mouth/nasolabial loops), fitted to the BS1 face
+   description; planes before detail; eyes in layers (sclera, sunken iris, cornea, tear line, shadow shell);
+   ears; deliberate small asymmetry. Grey-clay review at large size.
+4. **Clothes** - Aran sweater (panels, roll-neck folded 6-8 cm, ribbed hem, turned-back ribbed cuffs so the
+   tattoo shows) and charcoal flat-front trousers with a crease, via Cloth modifier (sewing, pins, shrink on
+   ribbing) + Solidify; two-tone wingtip shoes (hard-surface). Fold review.
+5. **Hair** - painted scalp + close base shell + layered cards, short back and sides, longer combed-back top
+   with a slight lift, darker roots, pomade sheen.
+6. **Detail and textures** - bake position/normal/AO/curvature; 3D masks in numpy; skin colour zones, mottling,
+   roughness map, pores as a tiling detail map; cable-knit + stitch detail; our own chain-tattoo design on a
+   seamless wrist island; light grime by cause. 2048 sets, budget ~40 MiB.
+7. **Rig and weights** - our 52 bones with checked rest directions (within 3-5 deg of the splicer's), per-joint
+   weight profiles, computed twist/helper bones, range-of-motion test poses + automated deformation checks.
+8. **Renderer upgrades (body.cpp / render.cpp)** - normal + mask maps, skin wrap/pre-integrated lighting and
+   two specular lobes, wool sheen, specular occlusion, match the game's fog and tone mapping; foot IK + pelvis
+   height scaling; posture layer; support-hand IK for two-handed guns; corrective shapes later.
+9. **In-game judging** - Jack next to a splicer in three lighting setups; fix; release.
