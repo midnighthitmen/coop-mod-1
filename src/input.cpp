@@ -8,6 +8,7 @@
 #include "backends/imgui_impl_win32.h"
 #include "input.h"
 #include "log.h"
+#include "script.h"
 #include "hooks.h"
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
@@ -39,6 +40,7 @@ static FnGetState s_origState = nullptr;
 static FnGetData s_origData = nullptr;
 
 static HRESULT STDMETHODCALLTYPE HookGetState(void* self, DWORD cb, LPVOID data) {
+    ScriptPumpFromInput();
     HRESULT hr = s_origState(self, cb, data);
     if (SUCCEEDED(hr) && s_menu && data) {
         if (cb == sizeof(DIMOUSESTATE) || cb == sizeof(DIMOUSESTATE2)) {
@@ -55,6 +57,7 @@ static HRESULT STDMETHODCALLTYPE HookGetState(void* self, DWORD cb, LPVOID data)
 }
 
 static HRESULT STDMETHODCALLTYPE HookGetData(void* self, DWORD cbObj, LPDIDEVICEOBJECTDATA rg, LPDWORD inOut, DWORD flags) {
+    ScriptPumpFromInput();
     HRESULT hr = s_origData(self, cbObj, rg, inOut, flags);
     if (SUCCEEDED(hr) && s_menu && inOut) {
         if (IsMouseDev(self) && rg) {

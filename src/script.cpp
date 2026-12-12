@@ -10,6 +10,7 @@
 #include "log.h"
 #include "ghost.h"
 #include "world.h"
+#include "sync.h"
 
 // UObject::ProcessEvent(UFunction*, void* Parms, void* Result) is slot 3 of UObject's vtable (checked in Ghidra:
 // it copies UFunction::ParmsSize (+0xBA) bytes into a frame, calls UFunction::Func (+0xC0), copies them back).
@@ -28,15 +29,27 @@ static void DrainQueue() {
     for (auto& t : q) t();
 }
 
-static void __fastcall HookPE(void* self, void* /*edx*/, void* func, void* parms, void* result) {
-    if (!s_gameThread) { s_gameThread = GetCurrentThreadId(); Log("Script: game thread is %lu", s_gameThread); }
+static void Pump() {
     if (s_depth == 0 && GetCurrentThreadId() == s_gameThread) {
         ++s_depth;
         DrainQueue();
         WorldTick();
         --s_depth;
     }
+}
+
+static void __fastcall HookPE(void* self, void* /*edx*/, void* func, void* parms, void* result) {
+    if (!s_gameThread) { s_gameThread = GetCurrentThreadId(); Log("Script: game thread is %lu", s_gameThread); }
+    Pump();
     s_origPE(self, func, parms, result);
+}
+
+// Called from the input hook: the game reads input on its main thread every frame, also at the main menu where
+// script events are rare. Only once our ProcessEvent hook is in (script calls need it).
+void ScriptPumpFromInput() {
+    if (!s_origPE) return;
+    if (!s_gameThread) { s_gameThread = GetCurrentThreadId(); Log("Script: game thread is %lu (from input)", s_gameThread); }
+    Pump();
 }
 
 bool ScriptInstall() {
@@ -251,6 +264,8 @@ void DevCommandsPoll() {
             continue;
         }
         if (l.rfind(L"!walker ", 0) == 0) { float sp = (float)_wtof(l.c_str() + 8); RunOnGameThread([sp] { WorldSetWalker(sp); }); continue; }
+        if (l.rfind(L"!travel ", 0) == 0) { std::string u(l.begin() + 8, l.end()); RunOnGameThread([u] { WorldTestTravel(u.c_str(), true); }); continue; }
+        if (l == L"!synctest") { SyncDevLoopback(); continue; }
         if (l.rfind(L"!sleep ", 0) == 0) { Sleep(_wtoi(l.c_str() + 7) * 1000); continue; }   // dev: pause between commands
         if (l.rfind(L"!anim ", 0) == 0) {
             std::string a(l.begin() + 6, l.end());

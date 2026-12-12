@@ -1,2 +1,2 @@
 #pragma once
-#define COOP_VERSION "0.6.0"
+#define COOP_VERSION "0.7.0"

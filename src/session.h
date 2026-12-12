@@ -64,6 +64,7 @@ struct RemotePlayer {
     std::string name;
     PlayerState state;
     unsigned long recvMs = 0;   // GetTickCount() when the last state arrived
+    bool isHost = false;
 };
 bool SessionActive();                         // in a session and welcomed
 void SessionPublishLocal(const PlayerState& st);
@@ -71,4 +72,7 @@ std::vector<RemotePlayer> SessionRemotes();
 void SessionSendGather(const GatherMsg& g);   // host only
 bool SessionPopGather(GatherMsg& out);        // clients: next gather from the host
 bool SessionTakeRegather();                   // host: someone new arrived, send a gather again
-int SessionLocalSlot();                       // 0 = host, 1..3 = others
+int SessionLocalSlot();
+void SessionSendTravel(const TravelMsg& t);   // client -> host, host -> everyone
+bool SessionPopTravel(TravelMsg& out);
+void SessionRequestSync();                    // client: ask the host for its game (save) to load                       // 0 = host, 1..3 = others

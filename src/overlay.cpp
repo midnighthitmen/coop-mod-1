@@ -11,6 +11,7 @@
 #include "session.h"
 #include "engine.h"
 #include "world.h"
+#include "sync.h"
 #include <cmath>
 #include <cstdio>
 #include "steam.h"
@@ -73,6 +74,7 @@ static void DrawStatusBox() {
             ImGui::Text("Co-op: %d/%d players%s", (int)players.size(), kMaxPlayers, SessionIsHost() ? " (host)" : "");
         }
         ImGui::TextColored(EngineReady() ? ImVec4(0.7f, 0.8f, 0.7f, 1) : ImVec4(1, 0.7f, 0.4f, 1), "%s", EngineStatus());
+        if (const char* st = SyncStatus(); st && *st) ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.4f, 1.0f), "%s", st);
         ImGui::TextDisabled("F10: Co-op menu");
     }
     ImGui::End();
@@ -308,7 +310,7 @@ static void DrawMenu() {
 }
 
 static HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
-    if (s_frames++ == 0) Log("Overlay: first frame presented");
+    if (s_frames++ == 0) Log("Overlay: first frame presented (thread %lu)", GetCurrentThreadId());
     if (!s_ready && !s_failed) {
         s_ready = SetupImGui(sc);
         s_failed = !s_ready;

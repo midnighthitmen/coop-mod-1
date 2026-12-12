@@ -20,7 +20,7 @@ cl /nologo /c /O2 /MT /EHsc /std:c++17 /W3 /DNDEBUG /DWIN32_LEAN_AND_MEAN /DNOMI
 cl /nologo /c /O2 /MT /W3 /DNDEBUG /I"%MH%\include" ^
    "%MH%\src\buffer.c" "%MH%\src\hook.c" "%MH%\src\trampoline.c" "%MH%\src\hde\hde32.c" || goto :fail
 link /nologo /DLL /OUT:"%ROOT%build\dinput8.dll" /DEF:"%ROOT%src\dinput8.def" /MACHINE:X86 ^
-   *.obj d3d11.lib dxgi.lib dxguid.lib user32.lib gdi32.lib || goto :fail
+   *.obj d3d11.lib dxgi.lib shell32.lib ole32.lib dxguid.lib user32.lib gdi32.lib || goto :fail
 popd
 echo BUILD OK: %ROOT%build\dinput8.dll
 exit /b 0

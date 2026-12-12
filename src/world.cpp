@@ -4,6 +4,7 @@
 #include <deque>
 #include <map>
 #include <cstdio>
+#include <cstring>
 #include "world.h"
 #include "engine.h"
 #include "script.h"
@@ -19,7 +20,8 @@ constexpr float kUnrealToRad = 2 * kPi / 65536.0f;
 struct Fields {
     bool ok = false;
     void *actor, *controller, *pawn, *playerController;
-    int pawnOff, locOff, rotOff, velOff, eyeOff, fovOff, physOff, baseOff;
+    int pawnOff, locOff, rotOff, velOff, eyeOff, fovOff, physOff, baseOff, levelOff, nextUrlOff;
+    void* levelInfo;
     BoolProp crouched, killMove, frozen;
 };
 static Fields F;
@@ -35,6 +37,9 @@ static bool InitFields() {
     F.velOff = EnginePropertyOffset(F.actor, "Velocity");
     F.eyeOff = EnginePropertyOffset(F.pawn, "EyeHeight");
     F.physOff = EnginePropertyOffset(F.actor, "Physics");
+    F.levelInfo = EngineFindClass("Engine", "LevelInfo");
+    F.levelOff = EnginePropertyOffset(F.actor, "Level");
+    F.nextUrlOff = EnginePropertyOffset(F.levelInfo, "NextURL");
     F.baseOff = EnginePropertyOffset(F.actor, "Base");
     F.fovOff = EnginePropertyOffset(F.playerController, "FOVAngle");
     if (F.fovOff <= 0) F.fovOff = EnginePropertyOffset(F.playerController, "DesiredFOV");
@@ -42,11 +47,107 @@ static bool InitFields() {
     F.killMove = EngineBoolProperty(F.playerController, "bKillMove");
     F.frozen = EngineBoolProperty(F.playerController, "bFrozen");
     F.ok = F.pawnOff > 0 && F.locOff > 0 && F.rotOff > 0 && F.velOff > 0 && F.physOff > 0 && F.baseOff > 0;
+    Log("World: level travel fields: Level %d, NextURL %d", F.levelOff, F.nextUrlOff);
     Log("World: fields %s (eye %d, fov %d, crouch %d, killMove %d, frozen %d)", F.ok ? "ready" : "MISSING",
         F.eyeOff, F.fovOff, F.crouched.ok(), F.killMove.ok(), F.frozen.ok());
     return F.ok;
 }
 template <class T> static T Rd(void* obj, int off) { T v{}; if (obj && off > 0) EngineRead((uintptr_t)obj + off, &v, sizeof(T)); return v; }
+
+// ---------- level travel ----------
+struct FStringRaw { wchar_t* data; int num, max; };
+
+static std::string ReadFString(void* obj, int off) {
+    FStringRaw f{};
+    if (!obj || off <= 0 || !EngineRead((uintptr_t)obj + off, &f, sizeof(f)) || !f.data || f.num <= 1 || f.num > 512) return "";
+    std::wstring w(f.num, 0);
+    if (!EngineRead((uintptr_t)f.data, &w[0], f.num * sizeof(wchar_t))) return "";
+    std::string out;
+    for (wchar_t c : w) { if (!c) break; out += (c < 128) ? (char)c : '?'; }
+    return out;
+}
+
+static std::string MapOfUrl(const std::string& url) {
+    size_t e = url.find_first_of("#?");
+    return url.substr(0, e);
+}
+
+static std::string s_travelSeen;      // NextURL already handled in this level
+static std::string s_travelFollowed;  // a level change we made because another player did
+
+// Start the same level change the other player made (LevelInfo.ServerTravel, the event the game itself uses).
+static bool FollowTravel(void* pc, const std::string& url) {
+    void* level = (void*)(uintptr_t)Rd<uint32_t>(pc, F.levelOff);
+    if (!level) return false;
+    static void* fn = ScriptFindFunction(F.levelInfo, "ServerTravel");
+    ScriptParams p(fn);
+    if (!p.ok() || p.data.size() < sizeof(FStringRaw)) { Log("World: ServerTravel not found"); return false; }
+    std::wstring w(url.begin(), url.end());
+    FStringRaw fs{ &w[0], (int)w.size() + 1, (int)w.size() + 1 };
+    p.set<FStringRaw>("URL", fs);
+    bool ok = ScriptCall(level, fn, p.data.data());
+    Log("World: following a level change to %s (%s)", url.c_str(), ok ? "started" : "failed");
+    return ok;
+}
+
+static void TravelTick(void* pc, const std::string& myLevel) {
+    void* level = pc ? (void*)(uintptr_t)Rd<uint32_t>(pc, F.levelOff) : nullptr;
+    std::string next = level ? ReadFString(level, F.nextUrlOff) : "";
+    if (!next.empty() && next != s_travelSeen) {
+        s_travelSeen = next;
+        bool mine = next != s_travelFollowed;   // I triggered it (not just following someone)
+        Log("World: level change starting: %s%s", next.c_str(), mine ? "" : " (following)");
+        if (SessionActive() && TravelUrlSafe(next.c_str()) && (mine || SessionLocalSlot() == 0)) {
+            TravelMsg t; strncpy(t.url, next.c_str(), sizeof(t.url) - 1);
+            SessionSendTravel(t);
+            Log("World: told %s about the level change", SessionLocalSlot() == 0 ? "everyone" : "the host");
+        }
+    }
+    TravelMsg t;
+    while (SessionPopTravel(t)) {
+        std::string url = t.url;
+        if (!next.empty()) { Log("World: already changing level, ignoring %s", url.c_str()); continue; }
+        if (_stricmp(MapOfUrl(url).c_str(), myLevel.c_str()) == 0) { Log("World: already in %s", myLevel.c_str()); continue; }
+        if (!pc) continue;
+        s_travelFollowed = url;
+        FollowTravel(pc, url);
+        break;
+    }
+}
+
+// ---------- joining / catching up (clients) ----------
+// When a client joins, or ends up in a different level than the host for a while, it asks the host for its game
+// (the host saves and sends it, see sync.cpp). If the host is just starting a new game (intro of the first
+// level), the client starts a new game too so everyone sees the intro together.
+static bool s_joinDone = false;
+static DWORD s_mismatchSince = 0, s_lastSyncAsk = 0;
+
+static void JoinTick(const std::string& myLevel, bool traveling) {
+    if (!SessionActive()) { s_joinDone = false; s_mismatchSince = 0; return; }
+    if (SessionLocalSlot() == 0) return;
+    RemotePlayer host; bool have = false;
+    for (auto& r : SessionRemotes()) if (r.isHost) { host = r; have = true; }
+    DWORD now = GetTickCount();
+    if (!have || now - host.recvMs > 3000 || !(host.state.flags & STATE_IN_LEVEL) || traveling) { s_mismatchSince = 0; return; }
+    bool same = SameLevel(host.state.level, myLevel.c_str());
+    bool hostInIntro = _stricmp(host.state.level, "0-Lighthouse") == 0 && !(host.state.flags & STATE_HAS_CONTROL);
+    if (!s_joinDone) {
+        s_joinDone = true;
+        if (hostInIntro) {
+            if (!same) { Log("World: the host is starting a new game - starting it too"); ConsoleCommand(L"open 0-Lighthouse"); }
+            return;
+        }
+        Log("World: joined a game in progress - asking the host for it");
+        SessionRequestSync(); s_lastSyncAsk = now;
+        return;
+    }
+    if (same) { s_mismatchSince = 0; return; }
+    if (!s_mismatchSince) s_mismatchSince = now;
+    if (now - s_mismatchSince > 20000 && now - s_lastSyncAsk > 30000) {
+        Log("World: still not in the host's level (%s) - asking the host for its game", host.state.level);
+        SessionRequestSync(); s_lastSyncAsk = now;
+    }
+}
 
 // ---------- state ----------
 struct Ghost {
@@ -203,11 +304,14 @@ void WorldTick() {
     if (level == "Entry") level.clear();   // the main menu
     if (level != s_level) {
         ForgetGhosts("level changed");
+        s_travelSeen.clear();
         s_level = level;
         s_hadControl = false;
         if (!level.empty()) Log("World: now in level %s", level.c_str());
     }
     void* pawn = pc ? (void*)(uintptr_t)Rd<uint32_t>(pc, F.pawnOff) : nullptr;
+    if (pc && !s_level.empty()) TravelTick(pc, s_level);
+    JoinTick(s_level, !s_travelSeen.empty());
 
     // ---- my state ----
     PlayerState me;
@@ -371,4 +475,11 @@ void WorldSetWalker(float speed) {
         if (it != s_ghosts.end()) { if (GhostAlive(it->second)) GhostDestroy(it->second.actor); s_ghosts.erase(it); }
     }
     Log("World: walker test speed %.0f", speed);
+}
+
+void WorldTestTravel(const char* url, bool asIfFromHost) {
+    void* pc = LocalPlayerController();
+    if (!pc) return;
+    if (asIfFromHost) { Log("World: travel test - pretending the host went to %s", url); s_travelFollowed = url; FollowTravel(pc, url); }
+    else { Log("World: travel test - starting a level change to %s myself", url); FollowTravel(pc, url); }
 }

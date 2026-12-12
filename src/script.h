@@ -29,3 +29,5 @@ struct ScriptParams {
     }
 };
 int NameIndex(const char* name);   // index of an existing FName, -1 if the game has no such name
+
+void ScriptPumpFromInput();   // input hook -> run queued game-thread work
