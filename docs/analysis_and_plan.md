@@ -147,3 +147,14 @@ The game runs through Proton. A proxy DLL works there too with the Steam launch 
 - Never modify the game's own files. The only thing put in `Build/Final` is our loader DLL, and
   removing it restores the vanilla game. Keep a backup note of exactly what was added.
 - No cheating/anti-cheat questions apply: single-player game, no online services touched.
+
+## Save files (checked 2026-12-11 with the user's first save)
+- One file per save: `Documents\BioshockHD\BioShock\SaveGames\<MM_DD_YYYY_HH_MM_SS>.bsb` (~330 KB), Steam Cloud synced
+  (`steam_autocloud.vdf`).
+- Header magic `RGMH`, then readable UTF-16 text: game name, the **save title with the level** (`0-Lighthouse - 12/11/2026 23:18:28`),
+  the file name and an inner entry name `mainSave.bsg`. It also holds a PNG thumbnail. The rest is compressed/packed
+  (entropy 7.95 bits/byte, not plain zlib).
+- What this means for co-op: we **don't need to understand the save contents** to share it. The mod copies the whole
+  `.bsb` file to every player, and reads the level name from the header for the lobby finder ("Playing: Lighthouse").
+  Each player's own character data lives in **our own small companion file** next to it (numbers only:
+  health, EVE, money, ADAM, plasmids, tonics, inventory, per Steam ID), not inside the game's file.
