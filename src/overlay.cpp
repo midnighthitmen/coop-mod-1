@@ -10,6 +10,9 @@
 #include "input.h"
 #include "session.h"
 #include "engine.h"
+#include "world.h"
+#include <cmath>
+#include <cstdio>
 #include "steam.h"
 #include "log.h"
 #include "version.h"
@@ -73,6 +76,53 @@ static void DrawStatusBox() {
         ImGui::TextDisabled("F10: Co-op menu");
     }
     ImGui::End();
+}
+
+// ---------- name tags (through walls) ----------
+static void DrawNameTags() {
+    CameraView cam; std::vector<NameTag> tags;
+    WorldGetTags(cam, tags);
+    if (!cam.valid || tags.empty()) return;
+    ImGuiIO& io = ImGui::GetIO();
+    ImDrawList* dl = ImGui::GetBackgroundDrawList();   // under our menus, over the game
+    float W = io.DisplaySize.x, H = io.DisplaySize.y, cx = W * 0.5f, cy = H * 0.5f;
+    float cp = cosf(cam.pitch), sp = sinf(cam.pitch), cyw = cosf(cam.yaw), syw = sinf(cam.yaw);
+    float fx = cp * cyw, fy = cp * syw, fz = sp;              // forward
+    float rx = -syw, ry = cyw, rz = 0;                        // right
+    float ux = -sp * cyw, uy = -sp * syw, uz = cp;            // up
+    float focal = cx / tanf(cam.fovDeg * 0.5f * 3.14159265f / 180.0f);
+    for (auto& t : tags) {
+        float dx = t.head.x - cam.loc.x, dy = t.head.y - cam.loc.y, dz = t.head.z - cam.loc.z;
+        float x = dx * rx + dy * ry + dz * rz, y = dx * ux + dy * uy + dz * uz, z = dx * fx + dy * fy + dz * fz;
+        float meters = sqrtf(dx * dx + dy * dy + dz * dz) / 52.5f;   // Unreal units: ~52.5 per metre
+        char label[96];
+        snprintf(label, sizeof(label), "%s  %.0f m", t.name.c_str(), meters);
+        ImVec2 ts = ImGui::CalcTextSize(label);
+        float sx = cx + x / (z > 1 ? z : 1) * focal, sy = cy - y / (z > 1 ? z : 1) * focal;
+        bool onScreen = z > 1 && sx > 0 && sx < W && sy > 0 && sy < H;
+        if (onScreen) {
+            float a = meters < 3 ? 0.35f : 1.0f;    // fade when standing right next to each other
+            ImVec2 p(sx - ts.x * 0.5f, sy - ts.y);
+            dl->AddRectFilled(ImVec2(p.x - 6, p.y - 3), ImVec2(p.x + ts.x + 6, p.y + ts.y + 3), IM_COL32(0, 0, 0, (int)(140 * a)), 4);
+            dl->AddText(p, IM_COL32(120, 230, 255, (int)(255 * a)), label);
+        } else {
+            // off screen or behind: arrow on the screen edge pointing the way
+            float ax = x, ay = -y;
+            if (z <= 1) { if (fabsf(ax) < 1e-3f) ax = 1; ay = (ay > 0 ? 1 : -1) * fabsf(ay); }
+            float len = sqrtf(ax * ax + ay * ay); if (len < 1e-3f) len = 1;
+            ax /= len; ay /= len;
+            float margin = 60 * io.FontGlobalScale;
+            float k = fminf((cx - margin) / (fabsf(ax) + 1e-3f), (cy - margin) / (fabsf(ay) + 1e-3f));
+            ImVec2 c(cx + ax * k, cy + ay * k);
+            float s = 14 * io.FontGlobalScale;
+            ImVec2 tip(c.x + ax * s, c.y + ay * s), l(c.x - ay * s * 0.6f - ax * s * 0.5f, c.y + ax * s * 0.6f - ay * s * 0.5f),
+                   r(c.x + ay * s * 0.6f - ax * s * 0.5f, c.y - ax * s * 0.6f - ay * s * 0.5f);
+            dl->AddTriangleFilled(tip, l, r, IM_COL32(120, 230, 255, 230));
+            ImVec2 p(c.x - ax * s * 1.6f - ts.x * 0.5f, c.y - ay * s * 1.6f - ts.y * 0.5f);
+            dl->AddRectFilled(ImVec2(p.x - 5, p.y - 2), ImVec2(p.x + ts.x + 5, p.y + ts.y + 2), IM_COL32(0, 0, 0, 140), 4);
+            dl->AddText(p, IM_COL32(120, 230, 255, 255), label);
+        }
+    }
 }
 
 // ---------- co-op menu ----------
@@ -283,6 +333,7 @@ static HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain* sc, UINT sync, UINT
             ImGui_ImplWin32_NewFrame();
             InputFeedImGui();
             ImGui::NewFrame();
+            DrawNameTags();
             DrawStatusBox();
             if (MenuOpen()) DrawMenu();
             ImGui::Render();

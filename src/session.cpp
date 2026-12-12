@@ -1,5 +1,6 @@
 #include <windows.h>
 #include <mutex>
+#include <atomic>
 #include <cstring>
 #include <cstdlib>
 #include <cstdio>
@@ -8,6 +9,7 @@
 #include "steam.h"
 #include "log.h"
 #include "version.h"
+#include "protocol.h"
 
 // ---------- Steam callback structs (Steam headers use 8-byte packing on Windows) ----------
 #pragma pack(push, 8)
@@ -48,16 +50,12 @@ private:
 };
 
 // ---------- packets ----------
-enum : uint8_t { PKT_PING = 1, PKT_PONG = 2, PKT_HELLO = 3, PKT_WELCOME = 4, PKT_REJECT = 5 };
 enum : uint8_t { REJECT_VERSION = 1, REJECT_PASSWORD = 2, REJECT_FULL = 3 };
 #pragma pack(push, 1)
-struct PktHeader { uint32_t magic; uint8_t proto; uint8_t type; };
 struct PktPing { PktHeader h; uint32_t seq; uint32_t sentMs; };
 struct PktHello { PktHeader h; char version[16]; uint64_t passwordHash; };
 struct PktReject { PktHeader h; uint8_t reason; };
 #pragma pack(pop)
-constexpr uint32_t kMagic = 0x4F435342; // "BSCO"
-constexpr uint8_t kProto = 2;
 constexpr int kSendUnreliable = 0, kSendReliable = 2;
 static const char* kGameTag = "bioshock_remastered_coop";
 constexpr uint64_t kBioShockAppId = 409710;
@@ -80,6 +78,23 @@ static std::string s_joinPassword;
 static bool s_waitingForPassword = false;
 static std::vector<LobbyListing> s_list;
 static std::vector<uint64_t> s_friendLobbies;
+// game-thread <-> session data (the game thread and the overlay thread both touch these)
+static std::mutex s_gmx;
+static PlayerState s_localState;
+static bool s_haveLocal = false;
+static std::vector<RemotePlayer> s_remotes;
+static std::vector<GatherMsg> s_gathersIn;
+static DWORD s_lastStateSend = 0;
+static bool s_regather = false;
+
+static void StoreRemote(uint64_t id, const std::string& name, const PlayerState& st) {
+    std::lock_guard<std::mutex> l(s_gmx);
+    for (auto& r : s_remotes) if (r.steamId == id) {
+        if (st.seq <= r.state.seq && r.state.seq - st.seq < 100000) return;   // old/duplicate packet
+        r.state = st; r.name = name; r.recvMs = GetTickCount(); return;
+    }
+    s_remotes.push_back({ id, name, st, GetTickCount() });
+}
 
 static void SetStatus(SessionState st, const char* fmt, ...) {
     s_state = st;
@@ -305,7 +320,7 @@ static void ReadPackets(SteamApi* s) {
                 SendTo(s, from, &rj, sizeof(rj), kSendReliable);
                 Log("Session: refused a player (reason %d)", reason);
             } else {
-                if (!p->welcomed) Log("Session: welcomed a player");
+                if (!p->welcomed) { Log("Session: welcomed a player"); s_regather = true; }
                 p->welcomed = true;
                 PktHeader w{ kMagic, kProto, PKT_WELCOME };
                 SendTo(s, from, &w, sizeof(w), kSendReliable);
@@ -326,6 +341,16 @@ static void ReadPackets(SteamApi* s) {
             continue;
         }
         if (!p->welcomed && !p->isHost) continue;                       // no game data from unchecked players
+        if (h->type == PKT_STATE) {
+            PlayerState st;
+            if (DecodeState(buf, size, st)) StoreRemote(from, p->name, st);
+            continue;
+        }
+        if (h->type == PKT_GATHER && p->isHost && !s_isHost) {
+            GatherMsg g;
+            if (DecodeGather(buf, size, g)) { std::lock_guard<std::mutex> l(s_gmx); s_gathersIn.push_back(g); }
+            continue;
+        }
         if ((h->type == PKT_PING || h->type == PKT_PONG) && size == sizeof(PktPing)) {
             PktPing* pk = (PktPing*)buf;
             if (h->type == PKT_PING) { pk->h.type = PKT_PONG; SendTo(s, from, pk, sizeof(*pk)); }
@@ -337,7 +362,14 @@ static void ReadPackets(SteamApi* s) {
     }
 }
 
+static void SessionTickInner();
+static void UpdateSharedFlags();
 void SessionTick() {
+    SessionTickInner();
+    UpdateSharedFlags();
+}
+
+static void SessionTickInner() {
     SteamApi* s = Steam();
     if (!s) return;
     if (!s_self) s_self = s->GetSteamID(s->user);
@@ -368,6 +400,21 @@ void SessionTick() {
             SessionLeave();
             SetStatus(SessionState::Failed, "The host didn't answer. They may not have the co-op mod running.");
             return;
+        }
+    }
+    if (s_state == SessionState::InLobby && now - s_lastStateSend >= 50) {
+        s_lastStateSend = now;
+        PlayerState st; bool have;
+        { std::lock_guard<std::mutex> l(s_gmx); st = s_localState; have = s_haveLocal; }
+        if (have) {
+            PktState pk = EncodeState(st);
+            for (auto& p : s_players) if (!p.isLocal && p.welcomed) SendTo(s, p.steamId, &pk, sizeof(pk));
+        }
+    }
+    {   // forget players who left
+        std::lock_guard<std::mutex> l(s_gmx);
+        for (size_t i = 0; i < s_remotes.size();) {
+            if (!FindPlayer(s_remotes[i].steamId)) s_remotes.erase(s_remotes.begin() + i); else ++i;
         }
     }
     if (s_state == SessionState::InLobby && now - s_lastPing > 500) {
@@ -430,6 +477,7 @@ void SessionLeave() {
     s_isHost = false;
     s_waitingForPassword = false;
     s_players.clear();
+    { std::lock_guard<std::mutex> l(s_gmx); s_remotes.clear(); s_gathersIn.clear(); }
     SetStatus(SessionState::Offline, "Not in a co-op session");
 }
 
@@ -474,3 +522,49 @@ SessionState SessionGetState() { return s_state; }
 const char* SessionStatusText() { return s_status; }
 bool SessionIsHost() { return s_isHost; }
 std::vector<PlayerInfo> SessionPlayers() { return s_players; }
+
+// ---------- game-thread side ----------
+void SessionPublishLocal(const PlayerState& st) {
+    std::lock_guard<std::mutex> l(s_gmx);
+    s_localState = st;
+    s_haveLocal = true;
+}
+
+std::vector<RemotePlayer> SessionRemotes() {
+    std::lock_guard<std::mutex> l(s_gmx);
+    return s_remotes;
+}
+
+void SessionSendGather(const GatherMsg& g) {
+    SteamApi* s = Steam();
+    if (!s || !s_isHost || s_state != SessionState::InLobby) return;
+    PktGather pk = EncodeGather(g);
+    for (auto& p : s_players) if (!p.isLocal && p.welcomed) SendTo(s, p.steamId, &pk, sizeof(pk), kSendReliable);
+}
+
+bool SessionPopGather(GatherMsg& out) {
+    std::lock_guard<std::mutex> l(s_gmx);
+    if (s_gathersIn.empty()) return false;
+    out = s_gathersIn.front();
+    s_gathersIn.erase(s_gathersIn.begin());
+    return true;
+}
+
+bool SessionTakeRegather() { bool r = s_regather; s_regather = false; return r; }
+
+static std::atomic<int> s_localSlot{ 0 };
+static std::atomic<bool> s_active{ false };
+int SessionLocalSlot() { return s_localSlot.load(); }
+bool SessionActive() { return s_active.load(); }
+
+static void UpdateSharedFlags() {
+    // host = 0, then the others in lobby order (the same order on every PC)
+    int slot = 0, n = 1;
+    for (auto& p : s_players) {
+        if (p.isHost) continue;
+        if (p.isLocal) { slot = n; break; }
+        ++n;
+    }
+    s_localSlot = slot;
+    s_active = (s_state == SessionState::InLobby);
+}

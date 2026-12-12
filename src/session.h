@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include "protocol.h"
 
 constexpr int kMaxPlayers = 4;
 
@@ -56,3 +57,18 @@ std::vector<LobbyListing> SessionLobbyList();
 // Password prompt: joined a passworded lobby (e.g. from an invite) without typing a password yet.
 bool SessionWaitingForPassword();
 void SessionSubmitPassword(const std::string& password);
+
+// ---------- used by the game-thread code (world.cpp) ----------
+struct RemotePlayer {
+    uint64_t steamId = 0;
+    std::string name;
+    PlayerState state;
+    unsigned long recvMs = 0;   // GetTickCount() when the last state arrived
+};
+bool SessionActive();                         // in a session and welcomed
+void SessionPublishLocal(const PlayerState& st);
+std::vector<RemotePlayer> SessionRemotes();
+void SessionSendGather(const GatherMsg& g);   // host only
+bool SessionPopGather(GatherMsg& out);        // clients: next gather from the host
+bool SessionTakeRegather();                   // host: someone new arrived, send a gather again
+int SessionLocalSlot();                       // 0 = host, 1..3 = others

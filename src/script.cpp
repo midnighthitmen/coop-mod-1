@@ -9,6 +9,7 @@
 #include "hooks.h"
 #include "log.h"
 #include "ghost.h"
+#include "world.h"
 
 // UObject::ProcessEvent(UFunction*, void* Parms, void* Result) is slot 3 of UObject's vtable (checked in Ghidra:
 // it copies UFunction::ParmsSize (+0xBA) bytes into a frame, calls UFunction::Func (+0xC0), copies them back).
@@ -32,6 +33,7 @@ static void __fastcall HookPE(void* self, void* /*edx*/, void* func, void* parms
     if (s_depth == 0 && GetCurrentThreadId() == s_gameThread) {
         ++s_depth;
         DrainQueue();
+        WorldTick();
         --s_depth;
     }
     s_origPE(self, func, parms, result);
@@ -130,14 +132,21 @@ bool ScriptCall(void* obj, void* func, void* parms) {
 
 void* LocalPlayerController() {
     // The local player's controller is the PlayerController instance whose "Player" (the viewport) is set.
+    // Cached; the full search runs at most twice a second.
     static void* pcCls = EngineFindClass("Engine", "PlayerController");
     static int playerOff = EnginePropertyOffset(pcCls, "Player");
+    static void* cached = nullptr; static int cachedIdx = -1; static DWORD lastScan = 0;
+    auto hasPlayer = [&](void* o) { uintptr_t p = 0; return playerOff > 0 && EngineRead((uintptr_t)o + playerOff, &p, 4) && p != 0; };
+    if (cached && EngineObject(cachedIdx) == cached && hasPlayer(cached)) return cached;
+    cached = nullptr;
+    DWORD now = GetTickCount();
+    if (now - lastScan < 500) return nullptr;
+    lastScan = now;
     for (int i = 0, n = EngineObjectCount(); i < n; ++i) {
         void* o = EngineObject(i);
-        if (!o || !EngineIsA(o, pcCls) || !EngineIsInstance(o)) continue;
-        uintptr_t player = 0;
-        if (playerOff > 0) EngineRead((uintptr_t)o + playerOff, &player, 4);
-        if (player) return o;
+        if (!o || !EngineIsA(o, pcCls) || !EngineIsInstance(o) || !hasPlayer(o)) continue;
+        cached = o; cachedIdx = i;
+        return o;
     }
     return nullptr;
 }
@@ -228,6 +237,8 @@ void DevCommandsPoll() {
     DeleteFileW(path);
     for (auto& l : lines) {
         if (l == L"!dumpworld") { RunOnGameThread([] { DumpWorld(); }); continue; }
+        if (l == L"!echo") { RunOnGameThread([] { WorldToggleEcho(); }); continue; }
+        if (l == L"!gathertest") { RunOnGameThread([] { WorldTestGather(); }); continue; }
         if (l == L"!ghost") { RunOnGameThread([] { Log("Dev: ghost test: %s", GhostDevSpawnTest().c_str()); }); continue; }
         RunOnGameThread([l] {
             std::string r = ConsoleCommand(l);

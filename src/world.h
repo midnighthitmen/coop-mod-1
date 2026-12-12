@@ -1,0 +1,17 @@
+#pragma once
+// Game-thread side of co-op: read the local player, show the other players' stand-in bodies, gather players at
+// level start. Called from inside the game's own ProcessEvent (so always on the game thread).
+#include <string>
+#include <vector>
+#include "ghost.h"
+
+void WorldTick();                       // called often; does its own timing
+
+// Dev/testing
+void WorldToggleEcho();                 // a fake "remote player" that copies you 1 s later, standing to your side
+void WorldTestGather();                 // act as a client that just got "gather here" from a host 6 m in front of you
+
+// Snapshot for the overlay (name tags), safe to call from the overlay thread.
+struct NameTag { std::string name; Vec3 head; bool sameLevel = true; };
+struct CameraView { bool valid = false; Vec3 loc; float pitch = 0, yaw = 0; float fovDeg = 90; };
+void WorldGetTags(CameraView& cam, std::vector<NameTag>& tags);

@@ -20,6 +20,7 @@ struct EngineLayout {
     int fieldNext = -1;
     int propElementSize = -1;
     int propOffset = -1;
+    int boolMask = -1;           // UBoolProperty: which bit inside the 32-bit word
 };
 
 bool EngineReady();                  // the scan finished and passed its checks
@@ -41,3 +42,8 @@ bool EngineIsA(void* obj, void* cls);
 int EnginePropertyOffset(void* cls, const char* prop);   // searches the class and its parents; -1 if not found
 bool EngineIsInstance(void* obj);        // a live object in the world (not a class/template in a script package)
 bool EngineRead(uintptr_t addr, void* out, size_t n);
+bool EngineWrite(uintptr_t addr, const void* in, size_t n);
+struct BoolProp { int offset = -1; uint32_t mask = 0; bool ok() const { return offset >= 0 && mask; } };
+BoolProp EngineBoolProperty(void* cls, const char* prop);
+bool EngineReadBool(void* obj, const BoolProp& b);
+std::string EngineLevelName(void* obj);   // the map an object lives in, e.g. "0-Lighthouse" (top package name)

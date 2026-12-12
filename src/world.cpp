@@ -1,0 +1,292 @@
+#include <windows.h>
+#include <cmath>
+#include <mutex>
+#include <deque>
+#include <map>
+#include "world.h"
+#include "engine.h"
+#include "script.h"
+#include "session.h"
+#include "protocol.h"
+#include "log.h"
+
+constexpr uint64_t kEchoId = 1;                 // fake Steam id for the echo test player
+constexpr float kPi = 3.14159265f;
+constexpr float kUnrealToRad = 2 * kPi / 65536.0f;
+
+// ---------- engine lookups (cached) ----------
+struct Fields {
+    bool ok = false;
+    void *actor, *controller, *pawn, *playerController;
+    int pawnOff, locOff, rotOff, velOff, eyeOff, fovOff;
+    BoolProp crouched, killMove, frozen;
+};
+static Fields F;
+static bool InitFields() {
+    if (F.ok) return true;
+    F.actor = EngineFindClass("Engine", "Actor");
+    F.controller = EngineFindClass("Engine", "Controller");
+    F.pawn = EngineFindClass("Engine", "Pawn");
+    F.playerController = EngineFindClass("Engine", "PlayerController");
+    F.pawnOff = EnginePropertyOffset(F.controller, "Pawn");
+    F.locOff = EnginePropertyOffset(F.actor, "Location");
+    F.rotOff = EnginePropertyOffset(F.actor, "Rotation");
+    F.velOff = EnginePropertyOffset(F.actor, "Velocity");
+    F.eyeOff = EnginePropertyOffset(F.pawn, "EyeHeight");
+    F.fovOff = EnginePropertyOffset(F.playerController, "FOVAngle");
+    if (F.fovOff <= 0) F.fovOff = EnginePropertyOffset(F.playerController, "DesiredFOV");
+    F.crouched = EngineBoolProperty(F.pawn, "bIsCrouched");
+    F.killMove = EngineBoolProperty(F.playerController, "bKillMove");
+    F.frozen = EngineBoolProperty(F.playerController, "bFrozen");
+    F.ok = F.pawnOff > 0 && F.locOff > 0 && F.rotOff > 0 && F.velOff > 0;
+    Log("World: fields %s (eye %d, fov %d, crouch %d, killMove %d, frozen %d)", F.ok ? "ready" : "MISSING",
+        F.eyeOff, F.fovOff, F.crouched.ok(), F.killMove.ok(), F.frozen.ok());
+    return F.ok;
+}
+template <class T> static T Rd(void* obj, int off) { T v{}; if (obj && off > 0) EngineRead((uintptr_t)obj + off, &v, sizeof(T)); return v; }
+
+// ---------- state ----------
+struct Ghost {
+    void* actor = nullptr;
+    int index = -1;            // object index, to check the actor still exists
+    Vec3 shown;                // smoothed position
+    float shownYaw = 0;
+    bool placed = false;
+};
+static std::map<uint64_t, Ghost> s_ghosts;
+static std::string s_level;
+static bool s_hadControl = false;
+static DWORD s_controlSince = 0;
+static uint32_t s_seq = 0, s_gatherId = 0, s_lastGatherApplied = 0;
+static GatherMsg s_pendingGather; static bool s_hasPendingGather = false;
+static DWORD s_lastTick = 0;
+
+// echo test
+static bool s_echo = false;
+static std::deque<std::pair<DWORD, std::vector<unsigned char>>> s_echoQueue;
+static PlayerState s_echoState; static DWORD s_echoRecv = 0; static bool s_echoHave = false;
+
+// overlay snapshot
+static std::mutex s_tagMx;
+static CameraView s_cam;
+static std::vector<NameTag> s_tags;
+
+static bool GhostAlive(Ghost& g) { return g.actor && EngineObject(g.index) == g.actor; }
+
+static Vec3 Lerp(const Vec3& a, const Vec3& b, float t) { return { a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t }; }
+static float Dist(const Vec3& a, const Vec3& b) { float dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z; return sqrtf(dx * dx + dy * dy + dz * dz); }
+static float AngleLerp(float a, float b, float t) { float d = fmodf(b - a + 3 * kPi, 2 * kPi) - kPi; return a + d * t; }
+
+static int ObjIndex(void* o) { int idx = -1; EngineRead((uintptr_t)o + Engine().objIndex, &idx, 4); return idx; }
+
+static bool CallActor(void* obj, const char* fn, ScriptParams& p) {
+    if (!p.ok()) return false;
+    return ScriptCall(obj, p.function, p.data.data());
+}
+
+// True if nothing solid is between the two points (the game's own FastTrace).
+static bool ClearLine(void* from, const Vec3& a, const Vec3& b) {
+    ScriptParams p(ScriptFindFunction(F.actor, "FastTrace"));
+    p.set<Vec3>("TraceEnd", b);
+    p.set<Vec3>("TraceStart", a);
+    return CallActor(from, "FastTrace", p) && p.get<int>("ReturnValue") != 0;
+}
+
+// Move our own body next to the host when gathering. Each player has a preferred side (slot 1 right, 2 left,
+// 3 behind). If that spot is blocked or behind a wall, try other directions around the host, then closer in.
+// A spot is only used if the host could see it (no wall between), so nobody lands on the far side of a wall.
+static bool TryPlace(void* pawn, const Vec3& anchor, const Vec3& at) {
+    if (!ClearLine(pawn, anchor, at)) return false;
+    ScriptParams p(ScriptFindFunction(F.actor, "SetLocation"));
+    p.set<Vec3>("NewLocation", at);
+    return CallActor(pawn, "SetLocation", p) && p.get<int>("ReturnValue");
+}
+
+static void ApplyGather(void* pc, void* pawn, const GatherMsg& g, int slot) {
+    (void)pc;
+    s_lastGatherApplied = g.id;
+    if (slot <= 0) return;
+    static const float slotAngle[4] = { 0, 90, -90, 180 };   // degrees from the host's facing
+    float hostYaw = g.yaw * kUnrealToRad;
+    for (float dist : { 140.0f, 100.0f, 70.0f }) {
+        for (int step = 0; step < 8; ++step) {
+            // preferred angle first, then alternate +45, -45, +90, ...
+            int k = (step + 1) / 2 * (step % 2 ? 1 : -1);
+            float ang = hostYaw + (slotAngle[slot] + k * 45.0f) * kPi / 180.0f;
+            Vec3 at{ g.loc.x + cosf(ang) * dist, g.loc.y + sinf(ang) * dist, g.loc.z + 10 };
+            if (TryPlace(pawn, g.loc, at)) {
+                Log("World: moved to my spawn spot (%.1f m from the host, %d deg off my usual side)", dist / 52.5f, k * 45);
+                return;
+            }
+        }
+    }
+    Log("World: no free space around the host - staying where I am");
+}
+
+static void ForgetGhosts(const char* why) {
+    if (!s_ghosts.empty()) Log("World: dropped %d stand-in bodies (%s)", (int)s_ghosts.size(), why);
+    s_ghosts.clear();   // the level that owned them is gone; never touch those pointers again
+}
+
+static void UpdateGhost(uint64_t id, const PlayerState& st, void* myPawn, float dt) {
+    Ghost& g = s_ghosts[id];
+    if (g.actor && !GhostAlive(g)) g = Ghost();
+    // body position: the network position moved forward by velocity a little (hides the ~50 ms update gap)
+    Vec3 target{ st.loc.x + st.vel.x * 0.05f, st.loc.y + st.vel.y * 0.05f, st.loc.z + st.vel.z * 0.05f };
+    float targetYaw = st.viewYaw * kUnrealToRad;
+    if (!g.actor) {
+        Rot3 r{ 0, st.viewYaw, 0 };
+        g.actor = GhostSpawn(target, r);
+        if (!g.actor) return;
+        g.index = ObjIndex(g.actor);
+        g.shown = target; g.shownYaw = targetYaw; g.placed = true;
+        Log("World: showing a player's stand-in body");
+    }
+    float t = 1.0f - expf(-dt * 15.0f);                    // smooth, frame-rate independent
+    if (Dist(g.shown, target) > 600) t = 1;                 // teleported: snap
+    g.shown = Lerp(g.shown, target, t);
+    g.shownYaw = AngleLerp(g.shownYaw, targetYaw, t);
+    Rot3 r{ 0, (int)(g.shownYaw / kUnrealToRad) & 0xFFFF, 0 };
+    GhostMove(g.actor, g.shown, r);
+}
+
+void WorldTick() {
+    DWORD now = GetTickCount();
+    if (now - s_lastTick < 14) return;     // ~70 updates a second at most
+    float dt = (now - s_lastTick) / 1000.0f; if (dt > 0.25f) dt = 0.25f;
+    s_lastTick = now;
+    if (!EngineReady() || !InitFields()) return;
+
+    void* pc = LocalPlayerController();
+    std::string level = pc ? EngineLevelName(pc) : "";
+    if (level == "Entry") level.clear();   // the main menu
+    if (level != s_level) {
+        ForgetGhosts("level changed");
+        s_level = level;
+        s_hadControl = false;
+        if (!level.empty()) Log("World: now in level %s", level.c_str());
+    }
+    void* pawn = pc ? (void*)(uintptr_t)Rd<uint32_t>(pc, F.pawnOff) : nullptr;
+
+    // ---- my state ----
+    PlayerState me;
+    me.seq = ++s_seq;
+    SetLevel(me.level, s_level.c_str());
+    bool control = false;
+    if (pawn && !s_level.empty()) {
+        me.loc = Rd<Vec3>(pawn, F.locOff);
+        me.vel = Rd<Vec3>(pawn, F.velOff);
+        Rot3 view = Rd<Rot3>(pc, F.rotOff);
+        me.viewPitch = (int16_t)(view.pitch & 0xFFFF);
+        me.viewYaw = (uint16_t)(view.yaw & 0xFFFF);
+        control = !EngineReadBool(pc, F.killMove) && !EngineReadBool(pc, F.frozen);
+        me.flags = STATE_IN_LEVEL | (control ? STATE_HAS_CONTROL : 0) | (EngineReadBool(pawn, F.crouched) ? STATE_CROUCHED : 0);
+    }
+    SessionPublishLocal(me);
+
+    // ---- gathering ----
+    if (control && !s_hadControl) { s_controlSince = now; Log("World: player has control in %s", s_level.c_str()); }
+    bool settled = control && now - s_controlSince > 1500;   // had control for 1.5 s (cutscene really over)
+    if (SessionActive() && SessionLocalSlot() == 0 && pawn) {
+        static bool sentForThisControl = false;
+        if (!control) sentForThisControl = false;
+        if ((settled && !sentForThisControl) || SessionTakeRegather()) {
+            GatherMsg g; g.id = ++s_gatherId; SetLevel(g.level, s_level.c_str()); g.loc = me.loc; g.yaw = me.viewYaw;
+            SessionSendGather(g);
+            sentForThisControl = true;
+            Log("World: told everyone to gather (id %u)", g.id);
+        }
+    }
+    GatherMsg g;
+    while (SessionPopGather(g)) { s_pendingGather = g; s_hasPendingGather = true; }
+    if (s_hasPendingGather && settled && pawn && SameLevel(s_pendingGather.level, s_level.c_str()) && s_pendingGather.id != s_lastGatherApplied) {
+        ApplyGather(pc, pawn, s_pendingGather, SessionLocalSlot());
+        s_hasPendingGather = false;
+    }
+    s_hadControl = control;
+
+    // ---- echo test: send myself through the packet encoder, play it back 1 s later, 1.5 m to the side ----
+    if (s_echo) {
+        PktState pk = EncodeState(me);
+        std::vector<unsigned char> bytes((unsigned char*)&pk, (unsigned char*)&pk + sizeof(pk));
+        s_echoQueue.push_back({ now, bytes });
+        while (!s_echoQueue.empty() && now - s_echoQueue.front().first >= 1000) {
+            PlayerState st;
+            if (DecodeState(s_echoQueue.front().second.data(), (uint32_t)s_echoQueue.front().second.size(), st)) {
+                float yaw = st.viewYaw * kUnrealToRad;
+                st.loc.x += -sinf(yaw) * 150; st.loc.y += cosf(yaw) * 150;
+                s_echoState = st; s_echoRecv = now; s_echoHave = true;
+            }
+            s_echoQueue.pop_front();
+        }
+    }
+
+    // ---- other players' bodies ----
+    std::vector<RemotePlayer> remotes = SessionRemotes();
+    if (s_echo && s_echoHave) remotes.push_back({ kEchoId, "Echo test", s_echoState, s_echoRecv });
+    std::vector<NameTag> tags;
+    for (auto& r : remotes) {
+        bool same = pawn && (r.state.flags & STATE_IN_LEVEL) && SameLevel(r.state.level, s_level.c_str());
+        bool stale = now - r.recvMs > 5000;
+        if (same && !stale) {
+            UpdateGhost(r.steamId, r.state, pawn, dt);
+            Ghost& gh = s_ghosts[r.steamId];
+            if (gh.actor) tags.push_back({ r.name, { gh.shown.x, gh.shown.y, gh.shown.z + 95 }, true });
+        } else {
+            auto it = s_ghosts.find(r.steamId);
+            if (it != s_ghosts.end()) { if (GhostAlive(it->second)) GhostDestroy(it->second.actor); s_ghosts.erase(it); }
+        }
+    }
+    for (auto it = s_ghosts.begin(); it != s_ghosts.end();) {     // players who left the session
+        bool known = false;
+        for (auto& r : remotes) known |= r.steamId == it->first;
+        if (!known) { if (GhostAlive(it->second)) GhostDestroy(it->second.actor); it = s_ghosts.erase(it); }
+        else ++it;
+    }
+
+    // ---- camera snapshot for the overlay ----
+    CameraView cam;
+    if (pawn) {
+        cam.valid = true;
+        cam.loc = me.loc;
+        cam.loc.z += F.eyeOff > 0 ? Rd<float>(pawn, F.eyeOff) : 60.0f;
+        cam.pitch = (int16_t)me.viewPitch * kUnrealToRad;
+        cam.yaw = me.viewYaw * kUnrealToRad;
+        float fov = F.fovOff > 0 ? Rd<float>(pc, F.fovOff) : 90.0f;
+        cam.fovDeg = (fov > 10 && fov < 170) ? fov : 90.0f;
+    }
+    std::lock_guard<std::mutex> l(s_tagMx);
+    s_cam = cam;
+    s_tags = tags;
+}
+
+void WorldGetTags(CameraView& cam, std::vector<NameTag>& tags) {
+    std::lock_guard<std::mutex> l(s_tagMx);
+    cam = s_cam;
+    tags = s_tags;
+}
+
+void WorldToggleEcho() {
+    s_echo = !s_echo;
+    s_echoQueue.clear(); s_echoHave = false;
+    if (!s_echo) {
+        auto it = s_ghosts.find(kEchoId);
+        if (it != s_ghosts.end()) { if (GhostAlive(it->second)) GhostDestroy(it->second.actor); s_ghosts.erase(it); }
+    }
+    Log("World: echo test player %s", s_echo ? "ON" : "OFF");
+}
+
+void WorldTestGather() {
+    void* pc = LocalPlayerController();
+    void* pawn = pc ? (void*)(uintptr_t)Rd<uint32_t>(pc, F.pawnOff) : nullptr;
+    if (!pawn) { Log("World: gather test needs a player in a level"); return; }
+    Vec3 loc = Rd<Vec3>(pawn, F.locOff);
+    Rot3 view = Rd<Rot3>(pc, F.rotOff);
+    float yaw = view.yaw * kUnrealToRad;
+    GatherMsg g; g.id = 0xFFFF0000u + (s_gatherId++); SetLevel(g.level, s_level.c_str());
+    (void)yaw;
+    g.loc = loc;   // the pretend host stands where I am; as slot 1 I should end up ~1.4 m to its right
+    g.yaw = (uint16_t)(view.yaw & 0xFFFF);
+    Log("World: gather test - pretending a host where I stand says gather (I'm slot 1)");
+    ApplyGather(pc, pawn, g, 1);
+}

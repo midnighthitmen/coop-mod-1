@@ -249,6 +249,40 @@ bool EngineIsInstance(void* obj) {
     return TopPackage((uintptr_t)obj) != TopPackage((uintptr_t)cls);   // lives in a map, not in the class's script package
 }
 
+static uintptr_t FindPropertyObject(void* cls, const char* prop) {
+    for (uintptr_t c = (uintptr_t)cls, d = 0; c && d < 32; c = Super(c), ++d) {
+        uintptr_t f = U32(c + L.structChildren);
+        for (int k = 0; f && k < 4000; ++k, f = U32(f + L.fieldNext))
+            if (EngineObjectName((void*)f) == prop && EngineObjectName(EngineObjectClass((void*)f)).find("Property") != std::string::npos)
+                return f;
+    }
+    return 0;
+}
+
+BoolProp EngineBoolProperty(void* cls, const char* prop) {
+    BoolProp b;
+    uintptr_t f = FindPropertyObject(cls, prop);
+    if (!f || L.boolMask < 0 || EngineObjectName(EngineObjectClass((void*)f)) != "BoolProperty") return b;
+    b.offset = (int)U32(f + L.propOffset);
+    b.mask = U32(f + L.boolMask);
+    return b;
+}
+
+bool EngineReadBool(void* obj, const BoolProp& b) {
+    if (!obj || !b.ok()) return false;
+    return (U32((uintptr_t)obj + b.offset) & b.mask) != 0;
+}
+
+bool EngineWrite(uintptr_t addr, const void* in, size_t n) {
+    if (addr < 0x10000) return false;
+    __try { memcpy((void*)addr, in, n); return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+std::string EngineLevelName(void* obj) {
+    return obj ? EngineObjectName((void*)TopPackage((uintptr_t)obj)) : "";
+}
+
 int EnginePropertyOffset(void* cls, const char* prop) {
     if (L.propOffset < 0) return -1;
     for (uintptr_t c = (uintptr_t)cls, d = 0; c && d < 32; c = Super(c), ++d) {
@@ -319,8 +353,19 @@ static bool FindReflection() {
         }
         if (ok && n >= 20) L.propOffset = po;
     }
-    Log("Engine: reflection: Super +0x%X, Children +0x%X, Next +0x%X, ElementSize +0x%X, Offset +0x%X (%d Actor properties)",
-        L.structSuper, L.structChildren, L.fieldNext, L.propElementSize, L.propOffset, (int)props.size());
+    // UBoolProperty bit mask: a field where every bool property holds a single bit, with several different bits in use.
+    for (int bm = L.propOffset + 4; bm <= L.propOffset + 0x40 && L.boolMask < 0; bm += 4) {
+        bool ok = true; std::unordered_set<uint32_t> bits; int n = 0;
+        for (auto& p : props) {
+            if (p.kind != "BoolProperty") continue;
+            uint32_t v = U32(p.o + bm);
+            ok &= v != 0 && (v & (v - 1)) == 0;
+            bits.insert(v); ++n;
+        }
+        if (ok && n >= 10 && bits.size() >= 4) L.boolMask = bm;
+    }
+    Log("Engine: reflection: Super +0x%X, Children +0x%X, Next +0x%X, ElementSize +0x%X, Offset +0x%X, BoolMask +0x%X (%d Actor properties)",
+        L.structSuper, L.structChildren, L.fieldNext, L.propElementSize, L.propOffset, L.boolMask, (int)props.size());
     if (L.propOffset < 0) return false;
     int loc = EnginePropertyOffset((void*)actor, "Location"), rot = EnginePropertyOffset((void*)actor, "Rotation");
     int pw = EnginePropertyOffset((void*)EngineFindClass("Engine", "Controller"), "Pawn");
