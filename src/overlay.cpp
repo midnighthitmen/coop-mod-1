@@ -90,7 +90,8 @@ static void DrawNameTags() {
     float fx = cp * cyw, fy = cp * syw, fz = sp;              // forward
     float rx = -syw, ry = cyw, rz = 0;                        // right
     float ux = -sp * cyw, uy = -sp * syw, uz = cp;            // up
-    float focal = cx / tanf(cam.fovDeg * 0.5f * 3.14159265f / 180.0f);
+    // The game's FOV is for a 4:3 screen; wider screens see more at the sides ("Hor+").
+    float focal = (H * 4.0f / 3.0f) * 0.5f / tanf(cam.fovDeg * 0.5f * 3.14159265f / 180.0f);
     for (auto& t : tags) {
         float dx = t.head.x - cam.loc.x, dy = t.head.y - cam.loc.y, dz = t.head.z - cam.loc.z;
         float x = dx * rx + dy * ry + dz * rz, y = dx * ux + dy * uy + dz * uz, z = dx * fx + dy * fy + dz * fz;

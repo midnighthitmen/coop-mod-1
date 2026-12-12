@@ -1,15 +1,21 @@
 #include <windows.h>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include "ghost.h"
 #include "engine.h"
 #include "script.h"
 #include "log.h"
 
 // The stand-in body: one of BioShock 1's own splicer models, shown on a plain model actor that has no AI.
-static const char* kGhostClassPkg = "VengeanceShared";
-static const char* kGhostClass = "AnimatedMeshAttachmentModel";
-static const char* kGhostMesh = "Agg_BreadWinner_Mesh";
+// SkeletalDecoration: a plain actor with a skeletal model that animates by itself (the "AttachmentModel" classes
+// only animate when attached to another character).
+static std::string s_classPkg = "Engine";
+static std::string s_class = "SkeletalDecoration";
+void GhostDevSetClass(const char* pkg, const char* cls) { s_classPkg = pkg; s_class = cls; Log("Dev: ghost class now %s.%s", pkg, cls); }
+// Male splicer models in order of preference; each level only has some of them loaded.
+static const char* kGhostMeshes[] = { "Agg_BreadWinner_Mesh", "Agg_Toasty_Mesh", "Agg_Waders_Mesh", "Agg_Pigskin_Mesh",
+                                      "Agg_Doctor_Mesh", "Agg_Ducky_Mesh", "CorpseMale" };
 constexpr unsigned char DT_Mesh = 2;
 
 static void* ActorClass() { static void* c = EngineFindClass("Engine", "Actor"); return c; }
@@ -41,8 +47,9 @@ static bool CallOn(void* obj, const char* fnName, ScriptParams& p) {
 
 void* GhostSpawn(const Vec3& loc, const Rot3& rot) {
     void* pc = LocalPlayerController();
-    void* cls = EngineFindClass(kGhostClassPkg, kGhostClass);
-    void* mesh = FindObjectByName("SkeletalMesh", kGhostMesh);
+    void* cls = EngineFindClass(s_classPkg.c_str(), s_class.c_str());
+    void* mesh = nullptr;
+    for (const char* m : kGhostMeshes) if ((mesh = FindObjectByName("SkeletalMesh", m)) != nullptr) break;
     if (!pc || !cls) { Log("Ghost: can't spawn (player %p, class %p)", pc, cls); return nullptr; }
     ScriptParams sp(ScriptFindFunction(ActorClass(), "Spawn"));
     sp.set<void*>("SpawnClass", cls);
@@ -75,7 +82,7 @@ void* GhostSpawn(const Vec3& loc, const Rot3& rot) {
         ScriptParams lm(ScriptFindFunction(ActorClass(), "LinkMesh"));
         lm.set<void*>("newMesh", mesh);
         CallOn(ghost, "LinkMesh", lm);
-    } else Log("Ghost: model %s isn't loaded in this level", kGhostMesh);
+    } else Log("Ghost: none of the stand-in models is loaded in this level");
     ScriptParams dt(ScriptFindFunction(ActorClass(), "SetDrawType"));
     dt.set<unsigned char>("NewDrawType", DT_Mesh);
     CallOn(ghost, "SetDrawType", dt);
@@ -98,6 +105,95 @@ void GhostDestroy(void* ghost) {
     CallOn(ghost, "Destroy", d);
 }
 
+int GhostPlayAnim(void* ghost, const char* anim, bool loop, float easeIn) {
+    return GhostPlayAnimIdx(ghost, NameIndex(anim), loop, easeIn);
+}
+
+static void* s_testGhost = nullptr; static int s_testGhostIdx = -1;
+struct FNameRaw { int index, number; };
+
+int GhostPlayAnimIdx(void* ghost, int nameIdx, bool loop, float easeIn) {
+    if (!ghost || nameIdx < 0) return -1;
+    ScriptParams p(ScriptFindFunction(ActorClass(), "PlayAnimationOnChannelFlatEaseIn"));
+    p.set<int>("Channel", 0);
+    p.set<FNameRaw>("AnimationName", { nameIdx, 0 });
+    p.set<float>("EaseInTime", easeIn);
+    p.set<int>("Flags", loop ? 8 /*kCAIF_EndBehaviorLoop*/ : 4 /*pause at the end*/);
+    if (!CallOn(ghost, "PlayAnimationOnChannelFlatEaseIn", p)) return -1;
+    int h = p.get<int>("ReturnValue");
+    ScriptParams v(ScriptFindFunction(ActorClass(), "IsAnimationHandleValid"));
+    v.set<int>("AnimationInstanceHandle", h);
+    return CallOn(ghost, "IsAnimationHandleValid", v) && v.get<int>("ReturnValue") ? h : -1;
+}
+
+void GhostSetAnimRate(void* ghost, int handle, float rate) {
+    if (!ghost || handle < 0) return;
+    ScriptParams p(ScriptFindFunction(ActorClass(), "SetAnimationPlaybackRate"));
+    p.set<int>("AnimationInstanceHandle", handle);
+    p.set<float>("Rate", rate);
+    CallOn(ghost, "SetAnimationPlaybackRate", p);
+}
+
+// Pick the first animation of each kind that this model can play in this level.
+GhostAnims GhostResolveAnims(void* ghost) {
+    static const char* idle[] = { "ME_Fidget_A_idle", "PI_Fidget_A_idle", "ME_fidget_SingleFrame_idle", "Fidget_LookingAroundFWD", "Decoy_Fidget" };
+    static const char* walk[4][3] = { { "ME_WalkFWD_A_idle", "PI_WalkFWD_A_idle", "ME_WalkFWD_A_agg" },
+                                      { "ME_WalkBWD_A_agg", "PI_WalkBWD_A_agg", nullptr },
+                                      { "ME_WalkLEFT_A_agg", "PI_WalkLEFT_B_Agg", nullptr },
+                                      { "ME_WalkRIGHT_A_agg", "PI_WalkRIGHT_B_Agg", nullptr } };
+    static const char* run[4][3] = { { "ME_runFWD_A_agg", "PI_runFWD_agg", "ME_RunFWD_B_agg" },
+                                     { "ME_runBWD_A_agg", "PI_runBWD_agg", nullptr },
+                                     { "ME_runLEFT_A_agg", "PI_RunLEFT_agg", nullptr },
+                                     { "ME_runRIGHT_A_agg", "PI_RunRIGHT_agg", nullptr } };
+    auto first = [&](const char* const* list, int n) {
+        for (int i = 0; i < n; ++i) {
+            if (!list[i]) continue;
+            int idx = NameIndex(list[i]);
+            if (idx >= 0 && GhostPlayAnimIdx(ghost, idx, true, 0) >= 0) return idx;
+        }
+        return -1;
+    };
+    GhostAnims a;
+    for (int d = 0; d < 4; ++d) { a.walk[d] = first(walk[d], 3); a.run[d] = first(run[d], 3); }
+    a.idle = first(idle, 5);
+    Log("Ghost: animations - idle %s, walk %s, run %s", a.idle >= 0 ? EngineName(a.idle).c_str() : "none",
+        a.walk[0] >= 0 ? EngineName(a.walk[0]).c_str() : "none", a.run[0] >= 0 ? EngineName(a.run[0]).c_str() : "none");
+    return a;
+}
+
+static int s_lastHandle = -1;
+static float AnimF(void* g, const char* fn, int h) {
+    ScriptParams p(ScriptFindFunction(ActorClass(), fn)); p.set<int>("AnimationInstanceHandle", h);
+    if (!CallOn(g, fn, p)) return -999;
+    return p.get<float>("ReturnValue");
+}
+static int AnimB(void* g, const char* fn, int h) {
+    ScriptParams p(ScriptFindFunction(ActorClass(), fn)); p.set<int>("AnimationInstanceHandle", h);
+    if (!CallOn(g, fn, p)) return -9;
+    return p.get<int>("ReturnValue");
+}
+std::string GhostDevAnimTest(const char* anim) {
+    if (!s_testGhost || EngineObject(s_testGhostIdx) != s_testGhost) return "no test ghost (use !ghost first)";
+    char buf[300];
+    if (!strcmp(anim, "info")) {
+        int h = s_lastHandle;
+        snprintf(buf, sizeof(buf), "anim info handle %d: valid %d, paused %d, time %.2f, len %.2f, rate %.2f, weight %.2f", h,
+            AnimB(s_testGhost, "IsAnimationHandleValid", h), AnimB(s_testGhost, "IsAnimationPaused", h),
+            AnimF(s_testGhost, "GetAnimationCurrentTime", h), AnimF(s_testGhost, "GetAnimationLengthAbsolute", h),
+            AnimF(s_testGhost, "GetAnimationPlaybackRate", h), AnimF(s_testGhost, "GetAnimationWeight", h));
+        return buf;
+    }
+    struct FNameRaw { int index, number; };
+    int idx = NameIndex(anim);
+    ScriptParams p(ScriptFindFunction(ActorClass(), "PlayAnimationOnChannel"));
+    p.set<int>("Channel", 0); p.set<FNameRaw>("AnimationName", { idx, 0 }); p.set<int>("Flags", 8);
+    CallOn(s_testGhost, "PlayAnimationOnChannel", p);
+    int h = p.get<int>("ReturnValue"); s_lastHandle = h;
+    snprintf(buf, sizeof(buf), "anim %s (name %d) -> handle %d, valid %d, len %.2f, weight %.2f", anim, idx, h,
+        AnimB(s_testGhost, "IsAnimationHandleValid", h), AnimF(s_testGhost, "GetAnimationLengthAbsolute", h), AnimF(s_testGhost, "GetAnimationWeight", h));
+    return buf;
+}
+
 std::string GhostDevSpawnTest() {
     Vec3 loc; Rot3 rot;
     if (!LocalPawnTransform(loc, rot)) return "no player";
@@ -107,6 +203,7 @@ std::string GhostDevSpawnTest() {
     void* g = GhostSpawn(at, face);
     char buf[200];
     if (!g) return "spawn failed";
+    s_testGhost = g; EngineRead((uintptr_t)g + Engine().objIndex, &s_testGhostIdx, 4);
     uintptr_t mesh = 0; unsigned char dt = 0;
     static int meshOff = Off("Mesh"), dtOff = Off("DrawType");
     EngineRead((uintptr_t)g + meshOff, &mesh, 4);

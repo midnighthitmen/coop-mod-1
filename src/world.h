@@ -9,7 +9,8 @@ void WorldTick();                       // called often; does its own timing
 
 // Dev/testing
 void WorldToggleEcho();                 // a fake "remote player" that copies you 1 s later, standing to your side
-void WorldTestGather();                 // act as a client that just got "gather here" from a host 6 m in front of you
+void WorldTestGather();
+void WorldSetWalker(float speed);       // a fake player circling you at this speed (0 = off)                 // act as a client that just got "gather here" from a host 6 m in front of you
 
 // Snapshot for the overlay (name tags), safe to call from the overlay thread.
 struct NameTag { std::string name; Vec3 head; bool sameLevel = true; };

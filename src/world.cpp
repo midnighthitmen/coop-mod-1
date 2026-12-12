@@ -55,6 +55,10 @@ struct Ghost {
     Vec3 shown;                // smoothed position
     float shownYaw = 0;
     bool placed = false;
+    GhostAnims anims;
+    int curAnim = -2;          // name index playing now
+    int handle = -1;
+    float speedSmooth = 0;
 };
 static std::map<uint64_t, Ghost> s_ghosts;
 static std::string s_level;
@@ -68,6 +72,10 @@ static DWORD s_lastTick = 0;
 static bool s_echo = false;
 static std::deque<std::pair<DWORD, std::vector<unsigned char>>> s_echoQueue;
 static PlayerState s_echoState; static DWORD s_echoRecv = 0; static bool s_echoHave = false;
+
+// walker test: a fake player walking a circle around where I stood
+static float s_walkerSpeed = 0, s_walkerAngle = 0; static Vec3 s_walkerCenter; static bool s_walkerCenterSet = false;
+constexpr uint64_t kWalkerId = 2;
 
 // overlay snapshot
 static std::mutex s_tagMx;
@@ -131,6 +139,32 @@ static void ForgetGhosts(const char* why) {
     s_ghosts.clear();   // the level that owned them is gone; never touch those pointers again
 }
 
+// Walk/run/idle from the player's ground speed and which way they move relative to where they look.
+static void AnimateGhost(Ghost& g, const PlayerState& st, float dt) {
+    float speed = sqrtf(st.vel.x * st.vel.x + st.vel.y * st.vel.y);
+    g.speedSmooth += (speed - g.speedSmooth) * (1.0f - expf(-dt * 8.0f));
+    float v = g.speedSmooth;
+    int dir = 0;   // 0 fwd, 1 back, 2 left, 3 right
+    if (v > 1) {
+        float yaw = g.shownYaw;
+        float f = (st.vel.x * cosf(yaw) + st.vel.y * sinf(yaw)) / speed;     // +1 forward
+        float r = (-st.vel.x * sinf(yaw) + st.vel.y * cosf(yaw)) / speed;    // +1 right
+        dir = fabsf(f) >= fabsf(r) ? (f >= 0 ? 0 : 1) : (r >= 0 ? 3 : 2);
+    }
+    const float kWalkRef = 140.0f, kRunRef = 330.0f;   // speeds (units/s) the animations were made for (estimates)
+    int want; float rate = 1;
+    if (v < 25) want = g.anims.idle;
+    else if (v < 230) { want = g.anims.walk[dir] >= 0 ? g.anims.walk[dir] : g.anims.walk[0]; rate = v / kWalkRef; }
+    else { want = g.anims.run[dir] >= 0 ? g.anims.run[dir] : (g.anims.walk[dir] >= 0 ? g.anims.walk[dir] : g.anims.walk[0]); rate = v / (g.anims.run[dir] >= 0 ? kRunRef : kWalkRef); }
+    if (want < 0) want = g.anims.idle;
+    if (rate < 0.5f) rate = 0.5f; if (rate > 2.0f) rate = 2.0f;
+    if (want != g.curAnim) {
+        g.curAnim = want;
+        g.handle = want >= 0 ? GhostPlayAnimIdx(g.actor, want, true, 0.2f) : -1;
+    }
+    if (g.handle >= 0 && want != g.anims.idle) GhostSetAnimRate(g.actor, g.handle, rate);
+}
+
 static void UpdateGhost(uint64_t id, const PlayerState& st, void* myPawn, float dt) {
     Ghost& g = s_ghosts[id];
     if (g.actor && !GhostAlive(g)) g = Ghost();
@@ -143,6 +177,7 @@ static void UpdateGhost(uint64_t id, const PlayerState& st, void* myPawn, float 
         if (!g.actor) return;
         g.index = ObjIndex(g.actor);
         g.shown = target; g.shownYaw = targetYaw; g.placed = true;
+        g.anims = GhostResolveAnims(g.actor);
         Log("World: showing a player's stand-in body");
     }
     float t = 1.0f - expf(-dt * 15.0f);                    // smooth, frame-rate independent
@@ -150,7 +185,10 @@ static void UpdateGhost(uint64_t id, const PlayerState& st, void* myPawn, float 
     g.shown = Lerp(g.shown, target, t);
     g.shownYaw = AngleLerp(g.shownYaw, targetYaw, t);
     Rot3 r{ 0, (int)(g.shownYaw / kUnrealToRad) & 0xFFFF, 0 };
-    GhostMove(g.actor, g.shown, r);
+    Vec3 at = g.shown;
+    if (st.flags & STATE_CROUCHED) at.z -= 30;   // no crouch animation for splicers: lower the body a bit
+    GhostMove(g.actor, at, r);
+    AnimateGhost(g, st, dt);
 }
 
 void WorldTick() {
@@ -243,6 +281,22 @@ void WorldTick() {
     // ---- other players' bodies ----
     std::vector<RemotePlayer> remotes = SessionRemotes();
     if (s_echo && s_echoHave) remotes.push_back({ kEchoId, "Echo test", s_echoState, s_echoRecv });
+    if (s_walkerSpeed > 0 && pawn) {
+        const float R = 150;
+        if (!s_walkerCenterSet) {   // circle centred 4 m in front of me
+            float y = me.viewYaw * kUnrealToRad;
+            s_walkerCenter = { me.loc.x + cosf(y) * 300, me.loc.y + sinf(y) * 300, me.loc.z };
+            s_walkerCenterSet = true;
+        }
+        s_walkerAngle += s_walkerSpeed / R * dt;
+        PlayerState w;
+        w.seq = s_seq; SetLevel(w.level, s_level.c_str()); w.flags = STATE_IN_LEVEL | STATE_HAS_CONTROL;
+        w.loc = { s_walkerCenter.x + cosf(s_walkerAngle) * R, s_walkerCenter.y + sinf(s_walkerAngle) * R, s_walkerCenter.z };
+        float tx = -sinf(s_walkerAngle), ty = cosf(s_walkerAngle);     // moving along the circle
+        w.vel = { tx * s_walkerSpeed, ty * s_walkerSpeed, 0 };
+        w.viewYaw = (uint16_t)((int)(atan2f(ty, tx) / kUnrealToRad) & 0xFFFF);
+        remotes.push_back({ kWalkerId, "Walker test", w, now });
+    }
     std::vector<NameTag> tags;
     for (auto& r : remotes) {
         bool same = pawn && (r.state.flags & STATE_IN_LEVEL) && SameLevel(r.state.level, s_level.c_str());
@@ -250,7 +304,7 @@ void WorldTick() {
         if (same && !stale) {
             UpdateGhost(r.steamId, r.state, pawn, dt);
             Ghost& gh = s_ghosts[r.steamId];
-            if (gh.actor) tags.push_back({ r.name, { gh.shown.x, gh.shown.y, gh.shown.z + 95 }, true });
+            if (gh.actor) tags.push_back({ r.name, { gh.shown.x, gh.shown.y, gh.shown.z + 85 }, true });
         } else {
             auto it = s_ghosts.find(r.steamId);
             if (it != s_ghosts.end()) { if (GhostAlive(it->second)) GhostDestroy(it->second.actor); s_ghosts.erase(it); }
@@ -308,4 +362,13 @@ void WorldTestGather() {
     g.yaw = (uint16_t)(view.yaw & 0xFFFF);
     Log("World: gather test - pretending a host where I stand says gather (I'm slot 1)");
     ApplyGather(pc, pawn, g, 1);
+}
+
+void WorldSetWalker(float speed) {
+    s_walkerSpeed = speed; s_walkerCenterSet = false;
+    if (speed <= 0) {
+        auto it = s_ghosts.find(kWalkerId);
+        if (it != s_ghosts.end()) { if (GhostAlive(it->second)) GhostDestroy(it->second.actor); s_ghosts.erase(it); }
+    }
+    Log("World: walker test speed %.0f", speed);
 }

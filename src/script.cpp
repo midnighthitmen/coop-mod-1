@@ -186,11 +186,19 @@ int ScriptParams::offsetOf(const char* name) const {
 }
 
 int NameIndex(const char* name) {
+    // Found names are cached for good (indexes never change); misses only until new names get loaded.
     static std::vector<std::pair<std::string, int>> cache;
+    static int countAtMiss = -1;
+    int count = EngineNameCount();
+    if (count != countAtMiss) {
+        countAtMiss = count;
+        cache.erase(std::remove_if(cache.begin(), cache.end(), [](auto& c) { return c.second < 0; }), cache.end());
+    }
     for (auto& c : cache) if (c.first == name) return c.second;
-    for (int i = 0, n = EngineNameCount(); i < n; ++i)
-        if (EngineName(i) == name) { cache.push_back({ name, i }); return i; }
-    return -1;
+    int found = -1;
+    for (int i = 0; i < count; ++i) if (EngineName(i) == name) { found = i; break; }
+    cache.push_back({ name, found });
+    return found;
 }
 
 // "!dumpworld": what's in the current level (class counts of live objects, loaded skeletal meshes) -> coop\world_dump.txt
@@ -237,6 +245,27 @@ void DevCommandsPoll() {
     DeleteFileW(path);
     for (auto& l : lines) {
         if (l == L"!dumpworld") { RunOnGameThread([] { DumpWorld(); }); continue; }
+        if (l.rfind(L"!ghostclass ", 0) == 0) {   // "!ghostclass Pkg Class"
+            std::string a(l.begin() + 12, l.end()); size_t sp = a.find(' ');
+            if (sp != std::string::npos) { std::string pk = a.substr(0, sp), c = a.substr(sp + 1); RunOnGameThread([pk, c] { GhostDevSetClass(pk.c_str(), c.c_str()); }); }
+            continue;
+        }
+        if (l.rfind(L"!walker ", 0) == 0) { float sp = (float)_wtof(l.c_str() + 8); RunOnGameThread([sp] { WorldSetWalker(sp); }); continue; }
+        if (l.rfind(L"!sleep ", 0) == 0) { Sleep(_wtoi(l.c_str() + 7) * 1000); continue; }   // dev: pause between commands
+        if (l.rfind(L"!anim ", 0) == 0) {
+            std::string a(l.begin() + 6, l.end());
+            RunOnGameThread([a] { Log("Dev: %s", GhostDevAnimTest(a.c_str()).c_str()); });
+            continue;
+        }
+        if (l == L"!names") {   // every FName -> coop\names.txt (local dev file)
+            RunOnGameThread([] {
+                wchar_t path[MAX_PATH]; swprintf_s(path, L"%snames.txt", ModFolder());
+                FILE* f = _wfopen(path, L"w"); if (!f) return;
+                for (int i = 0, n = EngineNameCount(); i < n; ++i) fprintf(f, "%s\n", EngineName(i).c_str());
+                fclose(f); Log("Dev: wrote names.txt");
+            });
+            continue;
+        }
         if (l == L"!echo") { RunOnGameThread([] { WorldToggleEcho(); }); continue; }
         if (l == L"!gathertest") { RunOnGameThread([] { WorldTestGather(); }); continue; }
         if (l == L"!ghost") { RunOnGameThread([] { Log("Dev: ghost test: %s", GhostDevSpawnTest().c_str()); }); continue; }
