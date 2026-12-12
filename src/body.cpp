@@ -175,11 +175,11 @@ struct WeaponLook { const char* cls; const char* model; bool skeletal; const cha
 static const WeaponLook kLooks[] = {
     { "Wrench",          "WP_AI_Wrench.WP_AI_Wrench",                         false, "MeleePipe", "WP_Wrench.WP_WrenchMesh" },
     { "Pistol",          "WP_AI_Pistol.WP_AI_Pistol",                         false, "Pistol",    nullptr },
-    { "MachineGun",      "WP_TommyGun.TommyGunMESH",                          true,  "Pistol",    nullptr, 1 },
+    { "MachineGun",      "WP_TommyGun.TommyGunMESH",                          true,  "Pistol",    nullptr, 2 },
     { "Shotgun",         "WP_Shotgun.WP_ShotgunMesh",                         true,  "Pistol",    nullptr, 2 },
-    { "GrenadeLauncher", "WP_GrenadeLauncher.WP_GrenadeLauncherMesh",         true,  "Pistol",    nullptr, 1 },
+    { "GrenadeLauncher", "WP_GrenadeLauncher.WP_GrenadeLauncherMesh",         true,  "Pistol",    nullptr, 2 },
     { "ChemicalThrower", "WP_ChemicalThrower.WP_ChemicalThrowerMesh",         true,  "Pistol",    nullptr, 2 },
-    { "Crossbow",        "WP_Crossbow.WP_CrossbowMesh",                       true,  "Pistol",    nullptr, 1 },
+    { "Crossbow",        "WP_Crossbow.WP_CrossbowMesh",                       true,  "Pistol",    nullptr, 2 },
 };
 static const WeaponLook* LookFor(const std::string& cls) {
     for (auto& l : kLooks) if (cls == l.cls) return &l;
@@ -290,10 +290,11 @@ static const char* kCast[]       = { "GR_AttackThrowShort_A", "GR_AttackThrowMid
 static std::string s_devAnim[5];   // idle, fire, reload, swing, cast
 static int s_devGen = 0;
 static float s_devPauseAt = -1;   // dev: hold the idle animation at this time
-static bool s_devShowUpper = false;
+static bool s_devShowUpper = false;   // dev: show the upper-body stand-in beside the body
 static bool s_devBoneLog = false;
 static int s_devFireChannel = 1;
-static bool s_devRetiny = false;   // dev: show the upper-body stand-in 1.5 m to the side
+static bool s_devRetiny = false;
+static int s_devFlip = -1;   // dev: !upperanim flip N (-1 = the table's)
 void BodyDevUpperAnim(const char* arg) {
     char slot[16] = {}, name[64] = {};
     if (sscanf(arg, "%15s %63s", slot, name) < 1) return;
@@ -303,6 +304,7 @@ void BodyDevUpperAnim(const char* arg) {
     if (!strcmp(slot, "show")) s_devShowUpper = atoi(name) != 0;
     if (!strcmp(slot, "log")) s_devBoneLog = atoi(name) != 0;
     if (!strcmp(slot, "firechannel")) s_devFireChannel = atoi(name);
+    if (!strcmp(slot, "flip")) s_devFlip = atoi(name);
     if (!strcmp(slot, "tiny")) { kTiny = (float)atof(name); s_devRetiny = true; }
     ++s_devGen;
     Log("Body: dev upper anim %s = '%s'", slot, name);
@@ -431,8 +433,9 @@ static void SetActorPlace(void* a, Vec3 at, Rot3 r) {
 // Put the weapon at a place with the given axes (turned half round first for the models that face the other way).
 static void PlaceHeldAt(Tracked& t, RVec at, RVec x, RVec y, RVec z) {
     if (!t.held.actor || EngineObject(t.held.index) != t.held.actor) return;
-    if (t.held.flip == 1) { x = { -x.x, -x.y, -x.z }; z = { -z.x, -z.y, -z.z }; }
-    if (t.held.flip == 2) { x = { -x.x, -x.y, -x.z }; y = { -y.x, -y.y, -y.z }; }
+    int flip = s_devFlip >= 0 ? s_devFlip : t.held.flip;
+    if (flip == 1) { x = { -x.x, -x.y, -x.z }; z = { -z.x, -z.y, -z.z }; }
+    if (flip == 2) { x = { -x.x, -x.y, -x.z }; y = { -y.x, -y.y, -y.z }; }
     SetActorPlace(t.held.actor, Vec3{ at.x, at.y, at.z }, AxesRot(x, y, z));
 }
 // Our model isn't drawn (the stand-in is shown): the weapon goes on the stand-in's own weapon spot.
