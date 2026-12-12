@@ -15,7 +15,7 @@ void WorldTestTravel(const char* url, bool asIfFromHost);       // a fake player
 
 // Snapshot for the overlay (name tags), safe to call from the overlay thread.
 struct NameTag { std::string name; Vec3 head; bool sameLevel = true; };
-struct CameraView { bool valid = false; Vec3 loc; float pitch = 0, yaw = 0; float fovDeg = 90; };
+struct CameraView { bool valid = false; Vec3 loc; float pitch = 0, yaw = 0; float fovDeg = 90; float hfov = 0; bool lock = true; float zoom = 1; };   // hfov > 0: use the game's real lens
 void WorldGetTags(CameraView& cam, std::vector<NameTag>& tags);
 
 bool WorldOnProcessEvent(void* obj, void* func, void* parms);   // every script call from the engine; true = don't run it

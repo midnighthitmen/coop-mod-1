@@ -17,6 +17,7 @@
 #include "steam.h"
 #include "log.h"
 #include "version.h"
+#include "render.h"
 #include <string>
 #include <cstring>
 
@@ -58,6 +59,7 @@ static bool SetupImGui(IDXGISwapChain* sc) {
     ImGui_ImplWin32_Init(s_hwnd);
     ImGui_ImplDX11_Init(s_dev, s_ctx);
     InputInstallWndProc(s_hwnd);
+    RenderInstall(s_dev, s_ctx);
     Log("Overlay: ready on D3D11, %ux%u, window %p", d.BufferDesc.Width, d.BufferDesc.Height, s_hwnd);
     return true;
 }
@@ -93,7 +95,8 @@ static void DrawNameTags() {
     float rx = -syw, ry = cyw, rz = 0;                        // right
     float ux = -sp * cyw, uy = -sp * syw, uz = cp;            // up
     // The game's FOV is for a 4:3 screen; wider screens see more at the sides ("Hor+").
-    float focal = (H * 4.0f / 3.0f) * 0.5f / tanf(cam.fovDeg * 0.5f * 3.14159265f / 180.0f);
+    float focal = cam.hfov > 0 ? (W * 0.5f) / LensTanHalfWidth(cam.hfov, cam.lock, cam.zoom, W / H)
+                               : (H * 4.0f / 3.0f) * 0.5f / tanf(cam.fovDeg * 0.5f * 3.14159265f / 180.0f);
     for (auto& t : tags) {
         float dx = t.head.x - cam.loc.x, dy = t.head.y - cam.loc.y, dz = t.head.z - cam.loc.z;
         float x = dx * rx + dy * ry + dz * rz, y = dx * ux + dy * uy + dz * uz, z = dx * fx + dy * fy + dz * fz;
@@ -327,6 +330,7 @@ static HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain* sc, UINT sync, UINT
     if (!esc && s_escWasDown && MenuOpen()) SetMenuOpen(false);
     s_escWasDown = esc && MenuOpen();
 
+    if (s_ready) RenderOnPresent();
     if (s_ready && !(flags & DXGI_PRESENT_TEST)) {
         ID3D11Texture2D* back = nullptr;
         ID3D11RenderTargetView* rtv = nullptr;

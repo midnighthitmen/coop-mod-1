@@ -1,6 +1,7 @@
 #pragma once
 // "Ghosts": the stand-in bodies that show the other players in your world. Game thread only.
 #include <string>
+#include <vector>
 
 struct Vec3 { float x = 0, y = 0, z = 0; };
 struct Rot3 { int pitch = 0, yaw = 0, roll = 0; };   // Unreal rotation units: 65536 = full turn
@@ -17,3 +18,10 @@ void GhostSetAnimRate(void* ghost, int handle, float rate);
 std::string GhostDevSpawnTest();
 std::string GhostDevAnimTest(const char* anim);      // dev: play an animation on the last test ghost                     // dev: spawn one in front of the player, report what happened
 void GhostDevSetClass(const char* pkg, const char* cls);
+std::string GhostDevBones(const char* arg);         // dev: skeleton dump / hide / track
+
+// Skeleton access (the bones of a stand-in model, animated by the game).
+struct GhostBoneName { int index = 0, number = 0; };   // an FName
+bool GhostSkeleton(void* ghost, std::vector<GhostBoneName>& names, std::vector<int>& parents);
+bool GhostBoneCoords(void* ghost, const GhostBoneName& bone, float out[12]);   // origin, x, y, z axes in the world
+void* GhostDevTestActor();   // the "!ghost" test ghost, if it still exists

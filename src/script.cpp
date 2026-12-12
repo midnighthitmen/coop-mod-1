@@ -12,6 +12,8 @@
 #include "world.h"
 #include "enemies.h"
 #include "sync.h"
+#include "render.h"
+#include "body.h"
 
 // UObject::ProcessEvent(UFunction*, void* Parms, void* Result) is slot 3 of UObject's vtable (checked in Ghidra:
 // it copies UFunction::ParmsSize (+0xBA) bytes into a frame, calls UFunction::Func (+0xC0), copies them back).
@@ -44,6 +46,7 @@ static void __fastcall HookPE(void* self, void* /*edx*/, void* func, void* parms
     Pump();
     if (GetCurrentThreadId() == s_gameThread && WorldOnProcessEvent(self, func, parms)) return;
     s_origPE(self, func, parms, result);
+    if (GetCurrentThreadId() == s_gameThread) BodyAfterProcessEvent(self, func, parms);
 }
 
 // Called from the input hook: the game reads input on its main thread every frame, also at the main menu where
@@ -299,6 +302,37 @@ void DevCommandsPoll() {
             });
             continue;
         }
+        if (l == L"!d3dframe") { RenderDevCaptureFrame(); continue; }
+        if (l.rfind(L"!props ", 0) == 0) {   // "!props Package Class Prop1 Prop2 ..." -> values on every object of that class
+            std::string a(l.begin() + 7, l.end());
+            RunOnGameThread([a] {
+                char pk[64] = {}, cl[64] = {}; int used = 0;
+                if (sscanf(a.c_str(), "%63s %63s %n", pk, cl, &used) < 2) return;
+                void* cls = EngineFindClass(pk, cl);
+                if (!cls) { Log("Dev: no class %s.%s", pk, cl); return; }
+                std::vector<std::string> props; char pr[64]; const char* q = a.c_str() + used; int u2 = 0;
+                while (sscanf(q, "%63s %n", pr, &u2) == 1) { props.push_back(pr); q += u2; }
+                int shown = 0;
+                for (int i = 0, n = EngineObjectCount(); i < n && shown < 6; ++i) {
+                    void* o = EngineObject(i);
+                    if (!o || !EngineIsA(o, cls)) continue;
+                    std::string line = EngineFullName(o) + ":";
+                    for (auto& p : props) {
+                        int off = EnginePropertyOffset(cls, p.c_str());
+                        BoolProp bp = EngineBoolProperty(cls, p.c_str());
+                        uint32_t v = 0; if (off >= 0) EngineRead((uintptr_t)o + off, &v, 4);
+                        float f; memcpy(&f, &v, 4);
+                        char b[128]; snprintf(b, sizeof(b), " %s@%d=%d/%.4g%s", p.c_str(), off, (int)v, f, bp.ok() ? (EngineReadBool(o, bp) ? " (bool true)" : " (bool false)") : "");
+                        line += b;
+                    }
+                    Log("Dev: %s", line.c_str()); ++shown;
+                }
+            });
+            continue;
+        }
+        if (l == L"!bodytest") { RunOnGameThread([] { BodyDevTest(); }); continue; }
+        if (l == L"!camprobe") { RunOnGameThread([] { BodyDevCamProbe(); }); RenderDevCaptureFrame(); continue; }
+        if (l.rfind(L"!bones", 0) == 0) { std::string a(l.begin() + (l.size() > 7 ? 7 : l.size()), l.end()); RunOnGameThread([a] { Log("Dev: %s", GhostDevBones(a.c_str()).c_str()); }); continue; }
         if (l == L"!echo") { RunOnGameThread([] { WorldToggleEcho(); }); continue; }
         if (l == L"!gathertest") { RunOnGameThread([] { WorldTestGather(); }); continue; }
         if (l == L"!ghost") { RunOnGameThread([] { Log("Dev: ghost test: %s", GhostDevSpawnTest().c_str()); }); continue; }

@@ -213,3 +213,94 @@ std::string GhostDevSpawnTest() {
              gl.x, gl.y, gl.z, mesh ? EngineObjectName((void*)mesh).c_str() : "none", dt);
     return buf;
 }
+
+// ---------- dev: the skeleton of the stand-in model (for fitting our own Jack model onto its animations) ----------
+// "!bones" -> coop\bones_dump.txt (every bone: index, name, parent, position and axes in the world);
+// "!bones hide" / "!bones show" -> hide the model (does it still animate?); "!bones track N" -> log bone N's position.
+struct FNameRaw2 { int index, number; };
+struct CoordsRaw { Vec3 o, x, y, z; };
+static FNameRaw2 BoneFName(void* g, int i) {
+    ScriptParams p(ScriptFindFunction(ActorClass(), "GetHighBoneNameFromIndex"));
+    p.set<int>("BoneIndex", i);
+    if (!CallOn(g, "GetHighBoneNameFromIndex", p)) return { 0, 0 };
+    return p.get<FNameRaw2>("ReturnValue");
+}
+static std::string FNameText(FNameRaw2 n) { return n.index > 0 ? EngineName(n.index) + (n.number ? "#" + std::to_string(n.number) : "") : ""; }
+static CoordsRaw BoneCoords(void* g, FNameRaw2 name) {
+    ScriptParams p(ScriptFindFunction(ActorClass(), "GetBoneCoords"));
+    p.set<FNameRaw2>("BoneName", name);
+    CallOn(g, "GetBoneCoords", p);
+    return p.get<CoordsRaw>("ReturnValue");
+}
+std::string GhostDevBones(const char* arg) {
+    if (!s_testGhost || EngineObject(s_testGhostIdx) != s_testGhost) return "no test ghost (use !ghost first)";
+    void* g = s_testGhost;
+    char buf[300];
+    if (!strcmp(arg, "hide") || !strcmp(arg, "show")) {
+        ScriptParams p(ScriptFindFunction(ActorClass(), "SetHidden"));
+        p.set<int>("NewHidden", !strcmp(arg, "hide"));
+        CallOn(g, "SetHidden", p);
+        return std::string("bones: model ") + arg;
+    }
+    if (!strncmp(arg, "track ", 6)) {
+        int i = atoi(arg + 6);
+        FNameRaw2 fn = BoneFName(g, i); std::string n = FNameText(fn);
+        CoordsRaw c = BoneCoords(g, fn);
+        snprintf(buf, sizeof(buf), "bone %d %s at (%.2f, %.2f, %.2f) x-axis (%.3f, %.3f, %.3f)", i, n.c_str(), c.o.x, c.o.y, c.o.z, c.x.x, c.x.y, c.x.z);
+        return buf;
+    }
+    wchar_t path[MAX_PATH]; swprintf_s(path, L"%sbones_dump.txt", ModFolder());
+    FILE* f = _wfopen(path, L"w");
+    if (!f) return "can't write bones_dump.txt";
+    Vec3 al{}; EngineRead((uintptr_t)g + Off("Location"), &al, sizeof(al));
+    Rot3 ar{}; EngineRead((uintptr_t)g + Off("Rotation"), &ar, sizeof(ar));
+    uintptr_t mesh = 0; EngineRead((uintptr_t)g + Off("Mesh"), &mesh, 4);
+    fprintf(f, "model %s, actor at (%.2f, %.2f, %.2f) yaw %d\n", mesh ? EngineObjectName((void*)mesh).c_str() : "none", al.x, al.y, al.z, ar.yaw);
+    fprintf(f, "index name parent | origin | x axis | y axis | z axis\n");
+    int count = 0;
+    for (int i = 0; i < 400; ++i) {
+        FNameRaw2 fn = BoneFName(g, i); std::string n = FNameText(fn);
+        if (n.empty()) break;
+        ScriptParams pp(ScriptFindFunction(ActorClass(), "GetHighBoneParent"));
+        pp.set<int>("BoneIndex", i); CallOn(g, "GetHighBoneParent", pp);
+        CoordsRaw c = BoneCoords(g, fn);
+        fprintf(f, "%d %s %d | %.3f %.3f %.3f | %.4f %.4f %.4f | %.4f %.4f %.4f | %.4f %.4f %.4f\n", i, n.c_str(), pp.get<int>("ReturnValue"),
+                c.o.x, c.o.y, c.o.z, c.x.x, c.x.y, c.x.z, c.y.x, c.y.y, c.y.z, c.z.x, c.z.y, c.z.z);
+        ++count;
+    }
+    fclose(f);
+    snprintf(buf, sizeof(buf), "wrote bones_dump.txt (%d bones)", count);
+    return buf;
+}
+
+void* GhostDevTestActor() { return (s_testGhost && EngineObject(s_testGhostIdx) == s_testGhost) ? s_testGhost : nullptr; }
+
+bool GhostSkeleton(void* g, std::vector<GhostBoneName>& names, std::vector<int>& parents) {
+    names.clear(); parents.clear();
+    void* fnName = ScriptFindFunction(ActorClass(), "GetHighBoneNameFromIndex");
+    void* fnParent = ScriptFindFunction(ActorClass(), "GetHighBoneParent");
+    for (int i = 0; i < 256; ++i) {
+        ScriptParams p(fnName); p.set<int>("BoneIndex", i);
+        if (!ScriptCall(g, p.function, p.data.data())) return false;
+        FNameRaw2 n = p.get<FNameRaw2>("ReturnValue");
+        if (n.index <= 0) break;
+        ScriptParams pp(fnParent); pp.set<int>("BoneIndex", i);
+        ScriptCall(g, pp.function, pp.data.data());
+        names.push_back({ n.index, n.number });
+        parents.push_back(pp.get<int>("ReturnValue"));
+    }
+    return !names.empty();
+}
+
+bool GhostBoneCoords(void* g, const GhostBoneName& n, float out[12]) {
+    static void* fn = ScriptFindFunction(ActorClass(), "GetBoneCoords");
+    static ScriptParams tmpl(fn);
+    static int nameOff = tmpl.offsetOf("BoneName"), retOff = tmpl.offsetOf("ReturnValue");
+    if (!fn || nameOff < 0 || retOff < 0) return false;
+    unsigned char buf[256] = {};
+    if (tmpl.data.size() > sizeof(buf)) return false;
+    memcpy(buf + nameOff, &n, 8);
+    if (!ScriptCall(g, fn, buf)) return false;
+    memcpy(out, buf + retOff, 48);
+    return true;
+}

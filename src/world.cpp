@@ -13,6 +13,7 @@
 #include "protocol.h"
 #include "log.h"
 #include "enemies.h"
+#include "body.h"
 
 constexpr uint64_t kEchoId = 1;                 // fake Steam id for the echo test player
 constexpr float kPi = 3.14159265f;
@@ -445,6 +446,12 @@ void WorldTick() {
         cam.yaw = me.viewYaw * kUnrealToRad;
         float fov = F.fovOff > 0 ? Rd<float>(pc, F.fovOff) : 90.0f;
         cam.fovDeg = (fov > 10 && fov < 170) ? fov : 90.0f;
+        RCamera rc;
+        if (BodyCamera(rc)) {   // the camera the game really draws with (view bob, cutscenes, zoom)
+            cam.loc = { rc.loc.x, rc.loc.y, rc.loc.z };
+            cam.pitch = (int16_t)rc.pitch * kUnrealToRad; cam.yaw = rc.yaw * kUnrealToRad;
+            cam.hfov = rc.hfov; cam.lock = rc.lock; cam.zoom = rc.zoom;
+        }
     }
     std::lock_guard<std::mutex> l(s_tagMx);
     s_cam = cam;
