@@ -24,4 +24,4 @@ void WorldTestScript(const char* label);   // dev: act as if another player set 
 void WorldDevVolumes(const char* moveInto);   // dev
 void WorldTestGive(const char* pkg, const char* cls, int amount);   // dev
 void WorldDevItemClasses();   // dev
-void WorldDevEquip(const char* cls);   // dev: !equip Pistol
+void WorldWalkerAction(const char* what, int arg);   // dev: !walkerdo fire|cast|reload|pitch N

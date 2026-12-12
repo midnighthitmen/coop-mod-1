@@ -14,6 +14,7 @@
 #include "sync.h"
 #include "render.h"
 #include "body.h"
+#include "input.h"
 
 // UObject::ProcessEvent(UFunction*, void* Parms, void* Result) is slot 3 of UObject's vtable (checked in Ghidra:
 // it copies UFunction::ParmsSize (+0xBA) bytes into a frame, calls UFunction::Func (+0xC0), copies them back).
@@ -44,6 +45,7 @@ static void Pump() {
 static void __fastcall HookPE(void* self, void* /*edx*/, void* func, void* parms, void* result) {
     if (!s_gameThread) { s_gameThread = GetCurrentThreadId(); Log("Script: game thread is %lu", s_gameThread); }
     Pump();
+    if (GetCurrentThreadId() == s_gameThread) BodyDevTraceEvent(self, func);
     if (GetCurrentThreadId() == s_gameThread && (WorldOnProcessEvent(self, func, parms) || BodyOnProcessEvent(self, func))) return;
     s_origPE(self, func, parms, result);
     if (GetCurrentThreadId() == s_gameThread) BodyAfterProcessEvent(self, func, parms);
@@ -268,7 +270,16 @@ void DevCommandsPoll() {
             if (sp != std::string::npos) { std::string pk = a.substr(0, sp), c = a.substr(sp + 1); RunOnGameThread([pk, c] { GhostDevSetClass(pk.c_str(), c.c_str()); }); }
             continue;
         }
-        if (l.rfind(L"!equip ", 0) == 0) { std::string a(l.begin() + 7, l.end()); RunOnGameThread([a] { WorldDevEquip(a.c_str()); }); continue; }
+        if (l == L"!trace on" || l == L"!trace off") { bool on = l == L"!trace on"; RunOnGameThread([on] { BodyDevTrace(on); }); continue; }
+        if (l.rfind(L"!click", 0) == 0) { InputDevHold(0, l.size() > 7 ? (DWORD)_wtoi(l.c_str() + 7) : 150); continue; }   // "!click 2000" = hold 2 s
+        if (l == L"!presskey r") { InputDevHold(1, 150); continue; }
+        if (l.rfind(L"!walkerdo ", 0) == 0) {
+            char w[16] = {}; int n = 0; std::string a(l.begin() + 10, l.end());
+            if (sscanf(a.c_str(), "%15s %d", w, &n) >= 1) { std::string W = w; RunOnGameThread([W, n] { WorldWalkerAction(W.c_str(), n); }); }
+            continue;
+        }
+        if (l.rfind(L"!upperanim ", 0) == 0) { std::string a(l.begin() + 11, l.end()); RunOnGameThread([a] { BodyDevUpperAnim(a.c_str()); }); continue; }
+        if (l == L"!animlist") { RunOnGameThread([] { BodyDevAnimList(); }); continue; }
         if (l.rfind(L"!walkerweapon", 0) == 0) { std::string a(l.begin() + (l.size() > 14 ? 14 : l.size()), l.end()); RunOnGameThread([a] { WorldSetWalkerWeapon(a.c_str()); }); continue; }
         if (l.rfind(L"!walker ", 0) == 0) { float sp = 0, ang = 0; swscanf(l.c_str() + 8, L"%f %f", &sp, &ang); RunOnGameThread([sp, ang] { WorldSetWalker(sp, ang); }); continue; }
         if (l.rfind(L"!travel ", 0) == 0) { std::string u(l.begin() + 8, l.end()); RunOnGameThread([u] { WorldTestTravel(u.c_str(), true); }); continue; }

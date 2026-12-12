@@ -7,7 +7,7 @@
 #include "ghost.h"
 
 constexpr uint32_t kMagic = 0x4F435342; // "BSCO"
-constexpr uint8_t kProto = 5;           // bump when any message changes
+constexpr uint8_t kProto = 6;           // bump when any message changes
 
 enum : uint8_t {
     PKT_PING = 1, PKT_PONG = 2, PKT_HELLO = 3, PKT_WELCOME = 4, PKT_REJECT = 5,
@@ -42,7 +42,11 @@ struct PlayerState {
     uint16_t viewYaw = 0;
     uint8_t flags = 0;
     char weapon[24] = {};    // the weapon they hold, e.g. "Pistol" ("" = empty hands or a plasmid)
+    uint8_t shots = 0;       // counts up once per shot / swing (wraps)
+    uint8_t casts = 0;       // counts up once per plasmid cast (wraps)
+    uint8_t action = 0;      // ACTION_* bits
 };
+enum : uint8_t { ACTION_RELOADING = 1 };
 
 struct PktState { PktHeader h; PlayerState s; };
 

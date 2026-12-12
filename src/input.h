@@ -8,3 +8,4 @@ void SetMenuOpen(bool open);
 void InputHookDirectInput(void* directInput8);  // called by the dinput8 proxy when the game creates DirectInput
 void InputInstallWndProc(HWND hwnd);
 void InputFeedImGui();                          // between ImGui_ImplWin32_NewFrame() and ImGui::NewFrame()
+void InputDevHold(int what, unsigned long ms);   // dev: 0 = left mouse, 1 = R key

@@ -188,6 +188,22 @@ Little Sisters and scripted sequences will need one-by-one work.
   socket coords. Shown as a SkeletalDecoration moved each frame to socket + (our hand - stand-in hand); attaching
   to the hidden stand-in hides it too. Our helper actors (stand-ins, weapons, probe) are destroyed on
   PreLevelSave so saves stay clean (checked: save + load, no strays).
+- 2026-12-12: v0.13.0 aiming / firing / reloading. FINDING: the engine only updates a skeleton while it draws the
+  model - a hidden (bHidden) stand-in freezes, so Jack's walk had been stuck in one pose. Stand-ins are now shrunk
+  (SetDrawScale 0.05, inside Jack) instead of hidden; bone positions are scaled back (StandInCoords). (The rest
+  probe stays hidden on purpose: never drawn = reference pose.) Upper body: a second shrunk stand-in per player
+  plays splicer anims (PI_aimposes held at 0 s = aim straight ahead; PI_Fire on channel 1 over it = recoil;
+  PI_Reload_A; ME_Fidget_A_agg + ME_attackMelee_*; GR_AttackThrowShort_A for plasmid casts). PI_Fire alone puts the
+  arms straight up (partial tracks) - only use it on top. Jack's bones from Spine1 up take that stand-in's turns
+  (quaternion blend in/out), then bend by the view pitch (spine 30/60 %, neck and arms 100 %; head only without a
+  weapon). Weapon kept in the hand's own frame. Network (protocol 6): shot counter (clip losing rounds, or entering
+  Hands state WeaponFiring for the wrench), cast counter (AbilityFiring), reloading flag (WeaponReloading).
+  Dev: !walkerdo fire|cast|reload|pitch N, !upperanim idle|fire|reload|swing|cast|pause|show|log ..., GiveWeapon /
+  GiveItem / LeftMousePressed / HandleReloadAndBioAmmo console commands for real-input tests.
+  Feet fix: a player's centre is 68 above the floor (CollisionHeight) but the splicer skeleton hangs its toes ~82
+  below its centre -> bodies sank ~14 units. Stand-ins are now raised by (rest-pose lowest bone - my half-height +
+  1.5 sole); the rest pose is now measured even without jack.jbm. The !walker test circle ignores walls (test only;
+  real players are drawn where they really are).
 
 ## Linux (Bazzite)
 The game runs through Proton. A proxy DLL works there too with the Steam launch option

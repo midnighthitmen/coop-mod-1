@@ -6,6 +6,7 @@
 #include <set>
 #include <string>
 #include "body.h"
+#include "protocol.h"
 #include "engine.h"
 #include "script.h"
 #include "render.h"
@@ -59,7 +60,7 @@ static M3 Ortho(RVec x, RVec y, RVec z) {   // clean rotation from the bone's ax
 static M3 Yaw(int yaw) { float a = yaw * kToRad, c = cosf(a), s = sinf(a); M3 m; m.c[0] = { c, s, 0 }; m.c[1] = { -s, c, 0 }; m.c[2] = { 0, 0, 1 }; return m; }
 
 // ---------- the stand-in's resting pose (per model), measured once on a hidden copy that never animates ----------
-struct Rest { std::vector<std::string> names; std::vector<GhostBoneName> fnames; std::vector<RVec> pos; std::vector<M3> rot; };   // actor-local
+struct Rest { std::vector<std::string> names; std::vector<GhostBoneName> fnames; std::vector<RVec> pos; std::vector<M3> rot; float feet = 0; };   // actor-local; feet = lowest bone (below 0)
 static std::map<std::string, Rest> s_rest;            // by stand-in model name
 struct Probe { void* actor = nullptr; int index = -1; DWORD at = 0; std::string mesh; };
 static Probe s_probe;
@@ -70,6 +71,25 @@ static std::string MeshName(void* actor) { static int off = EnginePropertyOffset
 static int ObjIdx(void* o) { int i = -1; EngineRead((uintptr_t)o + Engine().objIndex, &i, 4); return i; }
 static RVec ActorLoc(void* a) { static int off = EnginePropertyOffset(ActorClass(), "Location"); return Rd<RVec>(a, off); }
 static int ActorYaw(void* a) { static int off = EnginePropertyOffset(ActorClass(), "Rotation"); return Rd<Rot3>(a, off).yaw; }
+// The game only updates a model's bones while it draws it, so a stand-in that drives our body is not hidden but
+// shrunk to 5 % inside our body: still drawn (bones keep moving), too small to see. Bone turns don't change with
+// size; positions are scaled back up by StandInCoords.
+static float kTiny = 0.05f;
+static float kSole = 1.5f;   // the sole of the foot is a little below the toe bone   // dev: !upperanim tiny N
+static void SetTiny(void* a, bool tiny) {
+    static void* fn = ScriptFindFunction(EngineFindClass("Engine", "Actor"), "SetDrawScale");
+    ScriptParams p(fn); p.set<float>("NewScale", tiny ? kTiny : 1.0f);
+    ScriptCall(a, fn, p.data.data());
+}
+static float DrawScaleOf(void* a) { static int off = EnginePropertyOffset(EngineFindClass("Engine", "Actor"), "DrawScale"); float d = 1; if (off > 0) EngineRead((uintptr_t)a + off, &d, 4); return d > 0.001f ? d : 1.0f; }
+static RVec ActorLoc(void* a);
+// A stand-in's bone (or weapon spot), with its position as if the stand-in were full size.
+static bool StandInCoords(void* a, const GhostBoneName& n, float c[12], bool socket = false) {
+    if (!GhostBoneCoords(a, n, c, socket)) return false;
+    float s = DrawScaleOf(a);
+    if (s != 1.0f) { RVec l = ActorLoc(a); c[0] = l.x + (c[0] - l.x) / s; c[1] = l.y + (c[1] - l.y) / s; c[2] = l.z + (c[2] - l.z) / s; }
+    return true;
+}
 static void SetHiddenActor(void* a, bool h) {
     ScriptParams p(ScriptFindFunction(ActorClass(), "SetHidden")); p.set<int>("NewHidden", h ? 1 : 0);
     ScriptCall(a, p.function, p.data.data());
@@ -89,6 +109,7 @@ static bool MeasureRest(void* actor, Rest& r) {
         r.rot.push_back(MulM(inv, CoordsRot(c)));
         lo = fminf(lo, lp.z); hi = fmaxf(hi, lp.z);
     }
+    r.feet = lo;
     return hi - lo > 80;   // a real standing pose (not all bones in one spot)
 }
 
@@ -119,9 +140,25 @@ static RModelInfo s_model;
 static bool s_modelTried = false;
 
 struct Held { void* actor = nullptr; int index = -1; std::string mesh; GhostBoneName socket; int flip = 0; };   // the weapon model in a body's hand
+// The upper body: a second hidden stand-in that stands still and plays the aiming / firing / reloading animations.
+struct Upper {
+    void* actor = nullptr; int index = -1; std::string mesh;
+    std::string kind;                 // "gun", "melee" or "" (nothing out)
+    DWORD oneShotEnd = 0;             // a shot / swing / reload / cast is playing until then
+    bool reloadPlayed = false, seen = false;
+    uint8_t shots = 0, casts = 0;
+    int pitch = 0;
+    float weight = 0;                 // 0 = arms follow the walking stand-in, 1 = this one
+    DWORD lastMs = 0, born = 0;
+    int gen = -1;
+    bool hidden = false, held = false;
+    int handle = -1, topHandle = -1;
+    DWORD topEnd = 0;
+};
 struct Tracked {
     void* actor = nullptr; int index = -1; std::string mesh;
     Held held;
+    Upper upper;
     std::vector<int> map;          // our bone -> stand-in bone (in Rest order), -1 if it has none
     bool mapped = false, hidden = false;
     std::vector<GhostBoneName> names; std::vector<int> parents;   // stick-figure test
@@ -196,34 +233,6 @@ static void UpdateHeld(Tracked& t, const std::string& want) {
     Log("Body: holding %s (%s)", want.c_str(), EnginePath(mesh).c_str());
 }
 
-// dev: put this weapon (already owned) in the local player's hands
-void BodyDevEquip(void* pawn, const char* cls) {
-    void* c = EngineFindClass("ShockGame", cls);
-    if (!pawn || !c) { Log("Body: dev equip: no %s", cls); return; }
-    int ownerOff = EnginePropertyOffset(ActorClass(), "Owner");
-    for (int i = 0, n = EngineObjectCount(); i < n; ++i) {
-        void* o = EngineObject(i);
-        if (!o || !EngineIsA(o, c) || !EngineIsInstance(o) || Rd<void*>(o, ownerOff) != pawn) continue;
-        ScriptParams p(ScriptFindFunction(EngineFindClass("ShockGame", "ShockPlayer"), "Equip"));
-        p.set<void*>("theHoldable", o); p.set<int>("forceSwitch", 1);
-        bool ok = ScriptCall(pawn, p.function, p.data.data());
-        Log("Body: dev equip %s: %s", cls, ok ? "ok" : "failed");
-        return;
-    }
-    // not owned: make one and hand it over the way the game adds a picked-up weapon
-    ScriptParams sp(ScriptFindFunction(ActorClass(), "Spawn"));
-    sp.set<void*>("SpawnClass", c); sp.set<void*>("SpawnOwner", pawn); sp.set<int>("bNoCollisionFail", 1);
-    ScriptCall(pawn, sp.function, sp.data.data());
-    void* w = sp.get<void*>("ReturnValue");
-    if (!w) { Log("Body: dev equip: could not make a %s", cls); return; }
-    ScriptParams add(ScriptFindFunction(EngineFindClass("ShockGame", "ShockPlayer"), "PlayerAddAvailableHoldable"));
-    add.set<void*>("inHoldable", w);
-    ScriptCall(pawn, add.function, add.data.data());
-    ScriptParams p(ScriptFindFunction(EngineFindClass("ShockGame", "ShockPlayer"), "Equip"));
-    p.set<void*>("theHoldable", w); p.set<int>("forceSwitch", 1);
-    bool ok = ScriptCall(pawn, p.function, p.data.data());
-    Log("Body: dev made and equipped a %s: %s", cls, ok ? "ok" : "failed");
-}
 
 // The game is about to save: none of our helper actors (stand-in bodies, the weapons in their hands, the pose probe)
 // may end up in the save - loading it would bring back stray splicers and floating guns. They come back by themselves.
@@ -233,8 +242,9 @@ bool BodyOnProcessEvent(void* obj, void* func) {
     if (preSave < 0 || !func || !obj || *(int*)((char*)func + Engine().objName) != preSave) return false;
     bool ours = obj == s_probe.actor;
     for (void* a : s_ghostList) ours |= a == obj;
-    for (auto& b : s_bodies) ours |= b.second.held.actor == obj;
+    for (auto& b : s_bodies) ours |= b.second.held.actor == obj || b.second.upper.actor == obj;
     if (!ours) return false;
+    for (auto& b : s_bodies) if (b.second.upper.actor == obj) { b.second.upper.actor = nullptr; b.second.upper.index = -1; b.second.upper.kind = "?"; }
     if (obj == s_probe.actor) s_probe = Probe();
     for (auto& b : s_bodies) if (b.second.held.actor == obj) b.second.held = Held();
     GhostDestroy(obj);
@@ -267,23 +277,129 @@ void BodyHeldWeapon(void* pawn, char* out, int size) {
     }
 }
 
+
+// ---------- the upper body's animations ----------
+// Splicer animations every splicer model here has: PI_ = pistol, ME_ = melee, GR_ = grenade throwing.
+// The first one a model can play is used. "!upperanim slot NAME" (dev) tries another one first.
+static const char* kGunIdle[]    = { "PI_aimposes", "PI_fidget_A_Agg", "PI_Threaten_A_agg" };   // PI_aimposes: held at 0 s = aiming straight ahead
+static const char* kGunFire[]    = { "PI_Fire", "PI_Fire_B", "PI_fire_C" };
+static const char* kGunReload[]  = { "PI_Reload_A" };
+static const char* kMeleeIdle[]  = { "ME_Fidget_A_agg", "ME_fidget_SingleFrame_idle" };
+static const char* kMeleeSwing[] = { "ME_attackMelee_A", "ME_attackMelee_B", "ME_attackMelee_F", "ME_attackMelee_K" };
+static const char* kCast[]       = { "GR_AttackThrowShort_A", "GR_AttackThrowMid_A" };
+static std::string s_devAnim[5];   // idle, fire, reload, swing, cast
+static int s_devGen = 0;
+static float s_devPauseAt = -1;   // dev: hold the idle animation at this time
+static bool s_devShowUpper = false;
+static bool s_devBoneLog = false;
+static int s_devFireChannel = 1;
+static bool s_devRetiny = false;   // dev: show the upper-body stand-in 1.5 m to the side
+void BodyDevUpperAnim(const char* arg) {
+    char slot[16] = {}, name[64] = {};
+    if (sscanf(arg, "%15s %63s", slot, name) < 1) return;
+    const char* slots[] = { "idle", "fire", "reload", "swing", "cast" };
+    for (int i = 0; i < 5; ++i) if (!strcmp(slot, slots[i])) s_devAnim[i] = name;
+    if (!strcmp(slot, "pause")) s_devPauseAt = (float)atof(name);
+    if (!strcmp(slot, "show")) s_devShowUpper = atoi(name) != 0;
+    if (!strcmp(slot, "log")) s_devBoneLog = atoi(name) != 0;
+    if (!strcmp(slot, "firechannel")) s_devFireChannel = atoi(name);
+    if (!strcmp(slot, "tiny")) { kTiny = (float)atof(name); s_devRetiny = true; }
+    ++s_devGen;
+    Log("Body: dev upper anim %s = '%s'", slot, name);
+}
+template <size_t N> static int PickAnim(void* a, const char* const (&list)[N], int devSlot, bool random = false) {
+    if (!s_devAnim[devSlot].empty()) { int i = NameIndex(s_devAnim[devSlot].c_str()); if (GhostAnimValid(a, i)) return i; }
+    int ok[N]; int n = 0;
+    for (size_t k = 0; k < N; ++k) { int i = NameIndex(list[k]); if (GhostAnimValid(a, i)) ok[n++] = i; }
+    if (!n) return -1;
+    return random ? ok[GetTickCount() % n] : ok[0];
+}
+static void SetActorPlace(void* a, Vec3 at, Rot3 r);
+static void DropUpper(Upper& u) { if (u.actor && EngineObject(u.index) == u.actor) GhostDestroy(u.actor); u = Upper(); }
+
+static void UpdateUpper(Tracked& t, const BodyGhost& g) {
+    Upper& u = t.upper;
+    DWORD now = GetTickCount();
+    float dt = u.lastMs ? (now - u.lastMs) / 1000.0f : 0; u.lastMs = now;
+    if (dt > 0.25f) dt = 0.25f;
+    if (u.actor && EngineObject(u.index) != u.actor) { u.actor = nullptr; u.index = -1; u.kind = "?"; }
+    bool fired = u.seen && g.shots != u.shots, cast = u.seen && g.casts != u.casts;
+    u.shots = g.shots; u.casts = g.casts; u.seen = true; u.pitch = g.pitch;
+    std::string kind = g.weapon.empty() ? "" : g.weapon == "Wrench" ? "melee" : "gun";
+    bool busy = u.oneShotEnd && now < u.oneShotEnd;
+    bool need = !kind.empty() || cast || busy;
+    float target = need ? 1.0f : 0.0f;
+    u.weight += (target - u.weight) * (dt * 8 > 1 ? 1 : dt * 8);
+    if (!u.actor) {   // made together with the body and kept (making one shows it for a moment)
+        RVec l = ActorLoc(t.actor);
+        u.actor = GhostSpawn(Vec3{ l.x, l.y, l.z }, Rot3{ 0, ActorYaw(t.actor), 0 });
+        if (!u.actor) return;
+        u.index = ObjIdx(u.actor); u.mesh = MeshName(u.actor); u.kind = "?"; u.oneShotEnd = 0;
+        u.born = now; u.hidden = true;
+        SetTiny(u.actor, true);
+    }
+        {
+        RVec l = ActorLoc(t.actor); int yaw = ActorYaw(t.actor);
+        if (s_devShowUpper) { float a = yaw * kToRad; l.x += -sinf(a) * 120; l.y += cosf(a) * 120; }
+        SetActorPlace(u.actor, Vec3{ l.x, l.y, l.z }, Rot3{ 0, yaw, 0 });
+        static bool shown = false;
+        if (shown != s_devShowUpper) { SetTiny(u.actor, !s_devShowUpper); shown = s_devShowUpper; }
+    }
+    auto playOnce = [&](int anim, int channel) {   // channel 1 = on top of the aim (shots)
+        if (anim < 0) { Log("Body: upper body - no animation for this action"); return; }
+        int h = GhostPlayAnimIdx(u.actor, anim, false, channel ? 0.03f : 0.1f, channel);
+        if (s_devBoneLog) Log("Body: upper body plays %s on channel %d -> %d", EngineName(anim).c_str(), channel, h);
+        float len = GhostAnimLength(u.actor, anim);
+        DWORD end = now + (DWORD)((len > 0.1f ? len : 0.3f) * 1000) - 40;
+        if (channel) { u.topHandle = h; u.topEnd = end; } else { u.handle = h; u.oneShotEnd = end; }
+    };
+    bool restartIdle = kind != u.kind || u.gen != s_devGen;
+    u.kind = kind; u.gen = s_devGen;
+    if (cast) playOnce(PickAnim(u.actor, kCast, 4), 0);
+    else if (fired && kind == "gun") playOnce(PickAnim(u.actor, kGunFire, 1), s_devFireChannel);
+    else if (fired && kind == "melee") playOnce(PickAnim(u.actor, kMeleeSwing, 3, true), 0);
+    else if (g.reloading && kind == "gun" && !u.reloadPlayed && !busy) { playOnce(PickAnim(u.actor, kGunReload, 2), 0); u.reloadPlayed = true; }
+    else if ((u.oneShotEnd && now >= u.oneShotEnd) || restartIdle) {
+        u.oneShotEnd = 0;
+        int idle = kind == "gun" ? PickAnim(u.actor, kGunIdle, 0) : kind == "melee" ? PickAnim(u.actor, kMeleeIdle, 0) : -1;
+        u.handle = idle >= 0 ? GhostPlayAnimIdx(u.actor, idle, true, 0.15f) : -1;
+        float hold = s_devPauseAt >= 0 ? s_devPauseAt : (idle >= 0 && EngineName(idle) == "PI_aimposes") ? 0.0f : -1;
+        u.held = hold >= 0;
+        if (u.held && u.handle >= 0) GhostHoldAnim(u.actor, u.handle, hold);
+    }
+    if (u.topHandle >= 0 && now >= u.topEnd) { GhostStopAnim(u.actor, u.topHandle); u.topHandle = -1; }
+    if (!g.reloading) u.reloadPlayed = false;
+    static DWORD lastLog = 0;
+    if (s_devBoneLog && now - lastLog > 400) {
+        lastLog = now;
+        static GhostBoneName hand{ NameIndex("Bip01_R_Hand"), 0 };
+        float a[12] = {}, b[12] = {};
+        StandInCoords(u.actor, hand, a); StandInCoords(t.actor, hand, b);
+        static int lrtOff = EnginePropertyOffset(ActorClass(), "LastRenderTime");
+        RVec la = ActorLoc(u.actor), lb = ActorLoc(t.actor);
+        Log("Body: dev bones: upper hand %.1f %.1f %.1f (rel z %.1f, drawn %.2f, hidden %d) | main hand rel z %.1f (drawn %.2f)", a[0] - la.x, a[1] - la.y, a[2] - la.z, a[2] - la.z,
+            Rd<float>(u.actor, lrtOff), (int)u.hidden, b[2] - lb.z, Rd<float>(t.actor, lrtOff));
+    }
+}
+
 void BodySetGhosts(const std::vector<BodyGhost>& ghosts) {
     s_ghostList.clear();
     for (auto& g : ghosts) s_ghostList.push_back(g.actor);
     for (auto it = s_bodies.begin(); it != s_bodies.end();) {
         bool keep = false; for (auto& g : ghosts) keep |= g.actor == it->first;
-        if (!keep) DropHeld(it->second.held);
+        if (!keep) { DropHeld(it->second.held); DropUpper(it->second.upper); }
         it = keep ? std::next(it) : s_bodies.erase(it);
     }
     for (auto& g : ghosts) {
         Tracked& t = s_bodies[g.actor];
         if (!t.actor) { t.actor = g.actor; t.index = ObjIdx(g.actor); t.mesh = MeshName(g.actor); }
         UpdateHeld(t, g.weapon);
+        if (s_model.ok) UpdateUpper(t, g);
     }
     std::vector<void*> actors = s_ghostList;
     // a stand-in model we don't know the resting pose of yet -> measure it
     std::string want;
-    if (s_model.ok) for (void* a : actors) { std::string m = MeshName(a); if (!m.empty() && !s_rest.count(m) && !s_probeFailed.count(m)) { want = m; break; } }
+    for (void* a : actors) { std::string m = MeshName(a); if (!m.empty() && !s_rest.count(m) && !s_probeFailed.count(m)) { want = m; break; } }
     if (want.size() || s_probe.actor) ProbeTick(want);
 }
 
@@ -306,25 +422,99 @@ static Rot3 AxesRot(const RVec& x, const RVec& y, const RVec& z) {
     float roll = atan2f(z.x * sy.x + z.y * sy.y + z.z * sy.z, y.x * sy.x + y.y * sy.y + y.z * sy.z);
     return Rot3{ (int)lrintf(pitch * k), (int)lrintf(yaw * k), (int)lrintf(roll * k) };
 }
-// The weapon goes where the stand-in's weapon spot is, moved by as much as our right hand is away from its right hand.
-// No hand of ours (our model isn't drawn, the stand-in is shown): the weapon goes on the stand-in's own spot.
-static void PlaceHeld(Tracked& t, const RVec* ourHand) {
-    if (!t.held.actor || EngineObject(t.held.index) != t.held.actor || EngineObject(t.index) != t.actor) return;
-    static GhostBoneName handName{ NameIndex("Bip01_R_Hand"), 0 };
-    float g[12], h[12];
-    if (t.held.socket.index <= 0 || !GhostBoneCoords(t.actor, t.held.socket, g, true)) return;
-    Vec3 at{ g[0], g[1], g[2] };
-    if (ourHand && handName.index > 0 && GhostBoneCoords(t.actor, handName, h)) at = { g[0] - h[0] + ourHand->x, g[1] - h[1] + ourHand->y, g[2] - h[2] + ourHand->z };
-    RVec x{ g[3], g[4], g[5] }, y{ g[6], g[7], g[8] }, z{ g[9], g[10], g[11] };
-    if (t.held.flip == 1) { x = { -x.x, -x.y, -x.z }; z = { -z.x, -z.y, -z.z }; }
-    if (t.held.flip == 2) { x = { -x.x, -x.y, -x.z }; y = { -y.x, -y.y, -y.z }; }
-    Rot3 r = AxesRot(x, y, z);
+static void SetActorPlace(void* a, Vec3 at, Rot3 r) {
     static void* setLoc = ScriptFindFunction(ActorClass(), "SetLocation");
     static void* setRot = ScriptFindFunction(ActorClass(), "SetRotation");
-    ScriptParams pl(setLoc); pl.set<Vec3>("NewLocation", at); ScriptCall(t.held.actor, pl.function, pl.data.data());
-    ScriptParams pr(setRot); pr.set<Rot3>("NewRotation", r); ScriptCall(t.held.actor, pr.function, pr.data.data());
+    ScriptParams pl(setLoc); pl.set<Vec3>("NewLocation", at); ScriptCall(a, pl.function, pl.data.data());
+    ScriptParams pr(setRot); pr.set<Rot3>("NewRotation", r); ScriptCall(a, pr.function, pr.data.data());
+}
+// Put the weapon at a place with the given axes (turned half round first for the models that face the other way).
+static void PlaceHeldAt(Tracked& t, RVec at, RVec x, RVec y, RVec z) {
+    if (!t.held.actor || EngineObject(t.held.index) != t.held.actor) return;
+    if (t.held.flip == 1) { x = { -x.x, -x.y, -x.z }; z = { -z.x, -z.y, -z.z }; }
+    if (t.held.flip == 2) { x = { -x.x, -x.y, -x.z }; y = { -y.x, -y.y, -y.z }; }
+    SetActorPlace(t.held.actor, Vec3{ at.x, at.y, at.z }, AxesRot(x, y, z));
+}
+// Our model isn't drawn (the stand-in is shown): the weapon goes on the stand-in's own weapon spot.
+static void PlaceHeldOnStandIn(Tracked& t) {
+    float g[12];
+    if (!t.held.actor || EngineObject(t.index) != t.actor || t.held.socket.index <= 0 || !GhostBoneCoords(t.actor, t.held.socket, g, true)) return;
+    PlaceHeldAt(t, { g[0], g[1], g[2] }, { g[3], g[4], g[5] }, { g[6], g[7], g[8] }, { g[9], g[10], g[11] });
 }
 
+// ---------- rotations: quaternion blend ----------
+struct Q { float w, x, y, z; };
+static Q ToQ(const M3& m) {
+    float m00 = m.c[0].x, m11 = m.c[1].y, m22 = m.c[2].z, tr = m00 + m11 + m22; Q q;
+    if (tr > 0) { float s = sqrtf(tr + 1) * 2; q = { 0.25f * s, (m.c[1].z - m.c[2].y) / s, (m.c[2].x - m.c[0].z) / s, (m.c[0].y - m.c[1].x) / s }; }
+    else if (m00 > m11 && m00 > m22) { float s = sqrtf(1 + m00 - m11 - m22) * 2; q = { (m.c[1].z - m.c[2].y) / s, 0.25f * s, (m.c[1].x + m.c[0].y) / s, (m.c[2].x + m.c[0].z) / s }; }
+    else if (m11 > m22) { float s = sqrtf(1 + m11 - m00 - m22) * 2; q = { (m.c[2].x - m.c[0].z) / s, (m.c[1].x + m.c[0].y) / s, 0.25f * s, (m.c[2].y + m.c[1].z) / s }; }
+    else { float s = sqrtf(1 + m22 - m00 - m11) * 2; q = { (m.c[0].y - m.c[1].x) / s, (m.c[2].x + m.c[0].z) / s, (m.c[2].y + m.c[1].z) / s, 0.25f * s }; }
+    return q;
+}
+static M3 FromQ(Q q) {
+    float n = sqrtf(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z); if (n < 1e-6f) n = 1;
+    q = { q.w / n, q.x / n, q.y / n, q.z / n };
+    M3 m;
+    m.c[0] = { 1 - 2 * (q.y * q.y + q.z * q.z), 2 * (q.x * q.y + q.w * q.z), 2 * (q.x * q.z - q.w * q.y) };
+    m.c[1] = { 2 * (q.x * q.y - q.w * q.z), 1 - 2 * (q.x * q.x + q.z * q.z), 2 * (q.y * q.z + q.w * q.x) };
+    m.c[2] = { 2 * (q.x * q.z + q.w * q.y), 2 * (q.y * q.z - q.w * q.x), 1 - 2 * (q.x * q.x + q.y * q.y) };
+    return m;
+}
+static M3 Blend(const M3& a, const M3& b, float w) {   // a -> b
+    if (w <= 0) return a;
+    if (w >= 1) return b;
+    Q p = ToQ(a), q = ToQ(b);
+    float d = p.w * q.w + p.x * q.x + p.y * q.y + p.z * q.z;
+    if (d < 0) { q = { -q.w, -q.x, -q.y, -q.z }; }
+    return FromQ({ p.w + (q.w - p.w) * w, p.x + (q.x - p.x) * w, p.y + (q.y - p.y) * w, p.z + (q.z - p.z) * w });
+}
+// Turn by angle a (radians, + = up) about the body's sideways axis: forward tips towards up.
+static M3 PitchRot(RVec f, float a) {
+    RVec u{ 0, 0, 1 }; float c = cosf(a), s = sinf(a);
+    auto rot = [&](RVec v) {
+        float vf = v.x * f.x + v.y * f.y + v.z * f.z, vu = v.z;
+        RVec rest{ v.x - vf * f.x - vu * u.x, v.y - vf * f.y - vu * u.y, v.z - vf * f.z - vu * u.z };
+        float nf = vf * c - vu * s, nu = vf * s + vu * c;
+        return RVec{ rest.x + nf * f.x + nu * u.x, rest.y + nf * f.y + nu * u.y, rest.z + nf * f.z + nu * u.z };
+    };
+    M3 m; m.c[0] = rot({ 1, 0, 0 }); m.c[1] = rot({ 0, 1, 0 }); m.c[2] = rot({ 0, 0, 1 }); return m;
+}
+
+// Which of our bones the upper-body animation drives (Spine1 and everything above it), and how much of the
+// look-up/down angle each one takes: with a weapon the arms aim with the full angle (spine 30 %, 60 %, then 100 %
+// from the neck on); without one only the neck and head turn.
+struct BoneShares { bool ready = false; std::vector<bool> upper; std::vector<float> aim, look; int hand = -1; };
+static BoneShares s_shares;
+static void MakeShares() {
+    if (s_shares.ready) return;
+    s_shares.ready = true;
+    int n = (int)s_model.names.size();
+    auto find = [&](const char* nm) { for (int i = 0; i < n; ++i) if (_stricmp(s_model.names[i].c_str(), nm) == 0) return i; return -1; };
+    int sp1 = find("Bip01_Spine1"), sp2 = find("Bip01_Spine2"), neck = find("bip01_neck"), head = find("bip01_head");
+    s_shares.hand = find("Bip01_R_Hand");
+    s_shares.upper.assign(n, false); s_shares.aim.assign(n, 0); s_shares.look.assign(n, 0);
+    for (int i = 0; i < n; ++i) {
+        for (int b = i; b >= 0; b = s_model.parents[b]) {
+            if (b == sp1 && sp1 >= 0) s_shares.upper[i] = true;
+            if (s_shares.aim[i] == 0) {
+                if (b == head || b == neck) s_shares.aim[i] = 1.0f;
+                else if (b == sp2) s_shares.aim[i] = 0.6f;
+                else if (b == sp1) s_shares.aim[i] = 0.3f;
+            }
+            if (s_shares.look[i] == 0) { if (b == head) s_shares.look[i] = 0.7f; else if (b == neck) s_shares.look[i] = 0.3f; }
+        }
+    }
+}
+
+// The bone's world rotation change from rest on a stand-in (see Pose).
+static bool BoneDelta(void* actor, const Rest& rest, int k, const M3& ra, M3& d, float c[12]) {
+    if (!StandInCoords(actor, rest.fnames[k], c)) return false;
+    d = MulM(CoordsRot(c), T(MulM(ra, rest.rot[k])));
+    return true;
+}
+
+static void* LocalPawnObject();
 static bool Pose(Tracked& t, RBody& out) {
     if (EngineObject(t.index) != t.actor) return false;
     auto rit = s_rest.find(t.mesh);
@@ -342,21 +532,43 @@ static bool Pose(Tracked& t, RBody& out) {
         if (found < nb / 2) t.map.clear();
     }
     if (t.map.empty()) return false;
+    MakeShares();
     RVec loc = ActorLoc(t.actor); M3 ra = Yaw(ActorYaw(t.actor));
+    // the upper-body stand-in (aiming / firing / reloading), when there is one with the same model
+    Upper& u = t.upper;
+    bool useUpper = u.weight > 0.001f && u.actor && u.hidden && EngineObject(u.index) == u.actor && u.mesh == t.mesh;
+    M3 rau = useUpper ? Yaw(ActorYaw(u.actor)) : ra;
+    float pitch = (float)(int16_t)u.pitch * kToRad;
+    if (pitch > 1.3f) pitch = 1.3f;
+    if (pitch < -1.3f) pitch = -1.3f;
     std::vector<M3> delta(nb); std::vector<RVec> pos(nb); std::vector<bool> have(nb, false);
     for (int i = 0; i < nb; ++i) {
         int k = t.map[i];
         if (k < 0) continue;
         float c[12];
-        if (!GhostBoneCoords(t.actor, rest.fnames[k], c)) return false;
-        delta[i] = MulM(CoordsRot(c), T(MulM(ra, rest.rot[k])));
+        if (!BoneDelta(t.actor, rest, k, ra, delta[i], c)) return false;
         pos[i] = { c[0], c[1], c[2] };
         have[i] = true;
     }
+    if (s_devBoneLog) {
+        static DWORD lf = 0;
+        if (GetTickCount() - lf > 500) {
+            lf = GetTickCount(); RVec l = ActorLoc(t.actor); float lo = 1e9f; int li = -1;
+            for (int i = 0; i < nb; ++i) if (have[i] && pos[i].z - l.z < lo) { lo = pos[i].z - l.z; li = i; }
+            static int ch = EnginePropertyOffset(ActorClass(), "CollisionHeight");
+            void* me = LocalPawnObject();
+            Log("Body: dev Jack: lowest mapped bone %d at %.1f below centre; stand-in collision half-height %.1f; my half-height %.1f", li, -lo, Rd<float>(t.actor, ch), me ? Rd<float>(me, ch) : -1.0f);
+        }
+    }
     out.skin.resize(nb * 12);
+    const M3 I{ { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } } };
     for (int i = 0; i < nb; ++i) {   // parents come before children in the file
         int p = s_model.parents[i];
-        if (!have[i]) delta[i] = p >= 0 ? delta[p] : M3{ { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } } };
+        if (have[i]) {
+            if (useUpper && s_shares.upper[i]) { M3 du; float c[12]; if (BoneDelta(u.actor, rest, t.map[i], rau, du, c)) delta[i] = Blend(delta[i], du, u.weight); }
+            float share = u.weight * s_shares.aim[i] + (1 - u.weight) * s_shares.look[i];
+            if (share > 0 && pitch != 0) delta[i] = MulM(PitchRot(ra.c[0], pitch * share), delta[i]);
+        } else delta[i] = p >= 0 ? delta[p] : I;
         RVec bindW = Add(Mul(ra, s_model.bind[i]), loc);
         if (p >= 0) {
             RVec bindP = Add(Mul(ra, s_model.bind[p]), loc);
@@ -370,9 +582,27 @@ static bool Pose(Tracked& t, RBody& out) {
         m[4] = r.c[0].y; m[5] = r.c[1].y; m[6] = r.c[2].y; m[7] = tr.y;
         m[8] = r.c[0].z; m[9] = r.c[1].z; m[10] = r.c[2].z; m[11] = tr.z;
     }
-    static int ourHand = -2;
-    if (ourHand == -2) { ourHand = -1; for (int i = 0; i < nb; ++i) if (_stricmp(s_model.names[i].c_str(), "Bip01_R_Hand") == 0) ourHand = i; }
-    if (ourHand >= 0) PlaceHeld(t, &pos[ourHand]);
+    // The weapon keeps the place it has in the hand of the stand-in whose arm we follow: in the hand's own frame.
+    int hi = s_shares.hand, kh = hi >= 0 ? t.map[hi] : -1;
+    if (t.held.actor && kh >= 0 && t.held.socket.index > 0) {
+        void* src = useUpper && u.weight > 0.5f ? u.actor : t.actor;
+        float h[12], g[12];
+        if (StandInCoords(src, rest.fnames[kh], h) && StandInCoords(src, t.held.socket, g, true)) {
+            M3 H = CoordsRot(h), G = CoordsRot(g), HT = T(H);
+            M3 S = MulM(HT, G);
+            RVec o = Mul(HT, RVec{ g[0] - h[0], g[1] - h[1], g[2] - h[2] });
+            M3 F = MulM(delta[hi], MulM(ra, rest.rot[kh]));   // our hand, turned like the stand-in's
+            M3 W = MulM(F, S);
+            PlaceHeldAt(t, Add(pos[hi], Mul(F, o)), W.c[0], W.c[1], W.c[2]);
+            static DWORD lastLog = 0;
+            if (s_devBoneLog && GetTickCount() - lastLog > 1000) {
+                lastLog = GetTickCount();
+                RVec wl = ActorLoc(t.held.actor);
+                Log("Body: dev weapon %s: offset in hand %.1f %.1f %.1f, placed %.1f from our hand, actor at %.1f from it (src %s)", t.held.mesh.c_str(), o.x, o.y, o.z,
+                    Len(Mul(F, o)), Len(Sub(wl, pos[hi])), src == t.actor ? "body" : "upper");
+            }
+        }
+    }
     return true;
 }
 
@@ -417,9 +647,19 @@ void BodyAfterProcessEvent(void* obj, void* func, void* parms) {
         if (!t.actor) { t.actor = a; t.index = ObjIdx(a); t.mesh = MeshName(a); }
         RBody b;
         bool ok = s_model.ok && Pose(t, b);
-        if (ok != t.hidden && EngineObject(t.index) == a) { SetHiddenActor(a, ok); t.hidden = ok; }   // our body replaces the stand-in
+        if (s_devRetiny && t.hidden) { SetTiny(a, true); s_devRetiny = false; }
+        if (ok != t.hidden && EngineObject(t.index) == a) { SetTiny(a, ok); t.hidden = ok; }
+        if (s_devBoneLog) {
+            static DWORD lf = 0;
+            if (GetTickCount() - lf > 500) {
+                lf = GetTickCount(); float c[12]; RVec l = ActorLoc(a); float lo = 1e9f; std::string nm;
+                if (t.names.empty()) GhostSkeleton(a, t.names, t.parents);
+                for (auto& n : t.names) if (StandInCoords(a, n, c) && c[2] - l.z < lo) { lo = c[2] - l.z; nm = BoneText(n); }
+                Log("Body: dev feet: lowest bone %s at %.1f below the stand-in's centre (scale %.2f)", nm.c_str(), -lo, DrawScaleOf(a));
+            }
+        }   // our body replaces the stand-in
         if (ok) bodies.push_back(std::move(b));
-        else PlaceHeld(t, nullptr);
+        else PlaceHeldOnStandIn(t);
     }
     if (s_test) {
         void* g = GhostDevTestActor();
@@ -451,4 +691,80 @@ void BodyDevCamProbe() {
     Log("Body: (%u camera updates) camera at (%.2f, %.2f, %.2f) pitch %d yaw %d roll %d fov %.2f; wall straight ahead %.2f units away (hit %s)",
         s_calcViews, c.loc.x, c.loc.y, c.loc.z, (int16_t)c.rot.pitch, c.rot.yaw, (int16_t)c.rot.roll, c.fov, dx * f.x + dy * f.y + dz * f.z,
         t.get<void*>("ReturnValue") ? "yes" : "no");
+}
+
+void BodyDevAnimList() { if (!s_ghostList.empty()) GhostDevAnimList(s_ghostList[0]); else Log("Body: dev - no stand-in to list"); }
+
+// ---------- dev: fire / reload the local weapon, and trace which game functions run on it ----------
+static void* LocalPawnObject() {
+    void* pc = LocalPlayerController();
+    static int pawnOff = EnginePropertyOffset(EngineFindClass("Engine", "Controller"), "Pawn");
+    return pc && pawnOff > 0 ? Rd<void*>(pc, pawnOff) : nullptr;
+}
+static bool s_peTrace = false;
+static std::set<std::string> s_peSeen;
+void BodyDevTrace(bool on) { s_peTrace = on; s_peSeen.clear(); Log("Body: dev trace %s", on ? "on" : "off"); }
+static void* LocalHeldObject(void* pawn) {
+    static void* pawnCls = EngineFindClass("ShockGame", "ShockPawn");
+    static int holdOff = EnginePropertyOffset(pawnCls, "ActiveHoldable"), pendOff = EnginePropertyOffset(pawnCls, "PendingHoldable");
+    void* h = Rd<void*>(pawn, holdOff); if (!h) h = Rd<void*>(pawn, pendOff);
+    return h;
+}
+void BodyDevTraceEvent(void* obj, void* func) {
+    if (!s_peTrace || !obj || !func) return;
+    void* pawn = LocalPawnObject();
+    if (!pawn) return;
+    static int handsOff = EnginePropertyOffset(EngineFindClass("ShockGame", "ShockPawn"), "Hands");
+    void* hands = Rd<void*>(pawn, handsOff), *held = LocalHeldObject(pawn);
+    const char* who = obj == pawn ? "player" : obj == hands ? "hands" : obj == held ? "weapon" : nullptr;
+    if (!who) return;
+    std::string k = std::string(who) + "." + EngineObjectName(func);
+    if (s_peSeen.insert(k).second) Log("Body: trace %s", k.c_str());
+    static void* gsn = ScriptFindFunction(EngineFindClass("Core", "Object"), "GetStateName");
+    static int roundsOff = EnginePropertyOffset(EngineFindClass("ShockGame", "Weapon"), "RoundsRemaining");
+    auto stateOf = [&](void* o) -> std::string { if (!o) return "-"; ScriptParams p(gsn); ScriptCall(o, gsn, p.data.data()); return EngineName(p.get<int>("ReturnValue")); };
+    std::string now = "hands " + stateOf(hands) + ", weapon " + (held ? EngineObjectName(held) : "-") + " " + stateOf(held) + " rounds " + std::to_string(held ? Rd<int>(held, roundsOff) : -1);
+    static std::string last;
+    if (now != last) { last = now; Log("Body: trace state: %s", now.c_str()); }
+}
+
+// This player's actions, from the first-person hands' state: a shot = the clip losing a round (machine gun: every
+// round), or entering a firing state with a weapon that has no clip (wrench); a cast = entering AbilityFiring;
+// reloading while the hands are in a reloading state.
+void BodyLocalActions(void* pawn, uint8_t& shots, uint8_t& casts, uint8_t& action) {
+    static uint8_t s_shots = 0, s_casts = 0;
+    static std::string lastState; static void* lastWeapon = nullptr; static int lastRounds = -1;
+    shots = s_shots; casts = s_casts; action = 0;
+    static void* pawnCls = EngineFindClass("ShockGame", "ShockPawn");
+    static int handsOff = EnginePropertyOffset(pawnCls, "Hands");
+    static void* gsn = ScriptFindFunction(EngineFindClass("Core", "Object"), "GetStateName");
+    static int roundsOff = EnginePropertyOffset(EngineFindClass("ShockGame", "Weapon"), "RoundsRemaining");
+    static void* weaponCls = EngineFindClass("ShockGame", "Weapon");
+    void* hands = handsOff > 0 ? Rd<void*>(pawn, handsOff) : nullptr;
+    if (!hands || !gsn) return;
+    ScriptParams p(gsn);
+    if (!ScriptCall(hands, gsn, p.data.data())) return;
+    std::string st = EngineName(p.get<int>("ReturnValue"));
+    void* w = LocalHeldObject(pawn);
+    if (w && !EngineIsA(w, weaponCls)) w = nullptr;
+    int rounds = w ? Rd<int>(w, roundsOff) : -1;
+    bool firing = st == "WeaponFiring" || st == "WeaponZoomedFiring";
+    bool wasFiring = lastState == "WeaponFiring" || lastState == "WeaponZoomedFiring";
+    bool reloading = st == "WeaponReloading" || st == "ProceduralWeaponReloading";
+    if (w && w == lastWeapon && rounds >= 0 && lastRounds >= 0 && rounds < lastRounds && !reloading) s_shots += (uint8_t)(lastRounds - rounds);
+    else if (firing && !wasFiring && rounds < 0) ++s_shots;   // no clip (wrench)
+    if (st == "AbilityFiring" && lastState != "AbilityFiring") ++s_casts;
+    lastState = st; lastWeapon = w; lastRounds = rounds;
+    shots = s_shots; casts = s_casts; action = reloading ? ACTION_RELOADING : 0;
+}
+
+// How far to raise a stand-in so its feet stand on the floor: a player's centre is half its height above the floor,
+// but the splicer's model hangs its feet lower than that below its own centre.
+float BodyStandInLift(void* standIn, void* myPawn) {
+    if (!standIn || !myPawn) return 0;
+    auto it = s_rest.find(MeshName(standIn));
+    if (it == s_rest.end() || it->second.feet >= 0) return 0;
+    static int ch = EnginePropertyOffset(ActorClass(), "CollisionHeight");
+    float lift = -it->second.feet - Rd<float>(myPawn, ch) + kSole;
+    return lift > 0 && lift < 60 ? lift : 0;
 }

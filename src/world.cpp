@@ -189,6 +189,14 @@ static PlayerState s_echoState; static DWORD s_echoRecv = 0; static bool s_echoH
 static float s_walkerSpeed = 0, s_walkerAngle = 0; static Vec3 s_walkerCenter; static bool s_walkerCenterSet = false;
 constexpr uint64_t kWalkerId = 2;
 static std::string s_walkerWeapon;   // dev: what the walker holds
+static int s_walkerPitch = 0; static uint8_t s_walkerShots = 0, s_walkerCasts = 0; static DWORD s_walkerReloadUntil = 0;
+void WorldWalkerAction(const char* what, int arg) {   // dev: make the walker shoot / cast / reload / look up or down
+    if (!strcmp(what, "fire")) { s_walkerShots += (uint8_t)(arg > 0 ? arg : 1); }
+    else if (!strcmp(what, "cast")) ++s_walkerCasts;
+    else if (!strcmp(what, "reload")) s_walkerReloadUntil = GetTickCount() + 2500;
+    else if (!strcmp(what, "pitch")) s_walkerPitch = (int)(arg * 65536.0f / 360.0f);
+    Log("World: walker %s %d", what, arg);
+}
 void WorldSetWalkerWeapon(const char* mesh) { s_walkerWeapon = mesh; Log("World: walker holds '%s'", mesh); }
 
 // overlay snapshot
@@ -301,6 +309,7 @@ static void UpdateGhost(uint64_t id, const PlayerState& st, void* myPawn, float 
     Rot3 r{ 0, (int)(g.shownYaw / kUnrealToRad) & 0xFFFF, 0 };
     Vec3 at = g.shown;
     if (st.flags & STATE_CROUCHED) at.z -= 30;   // no crouch animation for splicers: lower the body a bit
+    at.z += BodyStandInLift(g.actor, myPawn);     // feet on the floor, not in it
     GhostMove(g.actor, at, r);
     AnimateGhost(g, st, dt);
 }
@@ -350,6 +359,7 @@ void WorldTick() {
         control = !scripted && !EngineReadBool(pc, F.killMove) && !EngineReadBool(pc, F.frozen);
         me.flags = STATE_IN_LEVEL | (control ? STATE_HAS_CONTROL : 0) | (EngineReadBool(pawn, F.crouched) ? STATE_CROUCHED : 0);
         BodyHeldWeapon(pawn, me.weapon, sizeof(me.weapon));
+        BodyLocalActions(pawn, me.shots, me.casts, me.action);
         static std::string lastHeld = "?";
         if (lastHeld != me.weapon) { lastHeld = me.weapon; Log("World: I'm holding %s", me.weapon[0] ? me.weapon : "no weapon"); }
     }
@@ -446,8 +456,14 @@ void WorldTick() {
         for (auto& g : s_ghosts) {
             if (!GhostAlive(g.second)) continue;
             BodyGhost b; b.actor = g.second.actor;
-            for (auto& r : remotes) if (r.steamId == g.first) b.weapon = r.state.weapon;
-            if (g.first == kWalkerId) b.weapon = s_walkerWeapon;
+            for (auto& r : remotes) if (r.steamId == g.first) {
+                b.weapon = r.state.weapon; b.pitch = r.state.viewPitch;
+                b.shots = r.state.shots; b.casts = r.state.casts; b.reloading = (r.state.action & ACTION_RELOADING) != 0;
+            }
+            if (g.first == kWalkerId) {
+                b.weapon = s_walkerWeapon; b.pitch = s_walkerPitch; b.shots = s_walkerShots; b.casts = s_walkerCasts;
+                b.reloading = GetTickCount() < s_walkerReloadUntil;
+            }
             ga.push_back(b);
         }
         BodySetGhosts(ga);
@@ -808,8 +824,6 @@ static bool GiveItem(const ItemMsg& m, bool devAnyClass) {
     Log("World: received %s x%d from another player (%s)", m.itemClass, m.amount, ok ? "ok" : "failed");
     return ok;
 }
-
-void WorldDevEquip(const char* cls) { BodyDevEquip(LocalPawn(), cls); }
 
 void WorldTestGive(const char* pkg, const char* cls, int amount) {
     ItemMsg m; strncpy(m.package, pkg, sizeof(m.package) - 1); strncpy(m.itemClass, cls, sizeof(m.itemClass) - 1); m.amount = amount;

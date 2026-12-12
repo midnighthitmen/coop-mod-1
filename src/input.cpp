@@ -39,9 +39,18 @@ static FnCreateDevice s_origCreate = nullptr;
 static FnGetState s_origState = nullptr;
 static FnGetData s_origData = nullptr;
 
+// dev: hold the left mouse button / the R key for the game until the given time (tests firing and reloading)
+static volatile DWORD s_devFireUntil = 0, s_devReloadUntil = 0;
+void InputDevHold(int what, DWORD ms) { (what == 0 ? s_devFireUntil : s_devReloadUntil) = GetTickCount() + ms; }
+
 static HRESULT STDMETHODCALLTYPE HookGetState(void* self, DWORD cb, LPVOID data) {
     ScriptPumpFromInput();
     HRESULT hr = s_origState(self, cb, data);
+    if (SUCCEEDED(hr) && data && !s_menu) {
+        DWORD now = GetTickCount();
+        if ((cb == sizeof(DIMOUSESTATE) || cb == sizeof(DIMOUSESTATE2)) && now < s_devFireUntil) ((DIMOUSESTATE*)data)->rgbButtons[0] = 0x80;
+        if (cb == 256 && now < s_devReloadUntil) ((BYTE*)data)[0x13] = 0x80;   // DIK_R
+    }
     if (SUCCEEDED(hr) && s_menu && data) {
         if (cb == sizeof(DIMOUSESTATE) || cb == sizeof(DIMOUSESTATE2)) {
             auto* m = (DIMOUSESTATE*)data;

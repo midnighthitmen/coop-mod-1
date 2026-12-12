@@ -13,8 +13,12 @@ void GhostDestroy(void* ghost);
 int GhostPlayAnim(void* ghost, const char* anim, bool loop, float easeIn = 0.25f);   // handle, or -1 if the model has no such animation
 struct GhostAnims { int idle = -1; int walk[4] = { -1, -1, -1, -1 }; int run[4] = { -1, -1, -1, -1 }; };   // name indexes; [fwd, back, left, right]
 GhostAnims GhostResolveAnims(void* ghost);
-int GhostPlayAnimIdx(void* ghost, int nameIdx, bool loop, float easeIn);   // handle, or -1
+int GhostPlayAnimIdx(void* ghost, int nameIdx, bool loop, float easeIn, int channel = 0);
+void GhostHoldAnim(void* ghost, int handle, float time);   // jump to a time and stay there
+void GhostStopAnim(void* ghost, int handle);             // fade it out   // handle, or -1
 void GhostSetAnimRate(void* ghost, int handle, float rate);
+float GhostAnimLength(void* ghost, int nameIdx);   // seconds, 0 if unknown
+bool GhostAnimValid(void* ghost, int nameIdx);
 std::string GhostDevSpawnTest();
 std::string GhostDevAnimTest(const char* anim);      // dev: play an animation on the last test ghost                     // dev: spawn one in front of the player, report what happened
 void GhostDevSetClass(const char* pkg, const char* cls);
@@ -25,3 +29,4 @@ struct GhostBoneName { int index = 0, number = 0; };   // an FName
 bool GhostSkeleton(void* ghost, std::vector<GhostBoneName>& names, std::vector<int>& parents);
 bool GhostBoneCoords(void* ghost, const GhostBoneName& bone, float out[12], bool socket = false);   // origin, x, y, z axes in the world
 void* GhostDevTestActor();   // the "!ghost" test ghost, if it still exists
+void GhostDevAnimList(void* ghost);   // dev: playable animations -> coop\\anims.txt

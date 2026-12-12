@@ -112,10 +112,10 @@ int GhostPlayAnim(void* ghost, const char* anim, bool loop, float easeIn) {
 static void* s_testGhost = nullptr; static int s_testGhostIdx = -1;
 struct FNameRaw { int index, number; };
 
-int GhostPlayAnimIdx(void* ghost, int nameIdx, bool loop, float easeIn) {
+int GhostPlayAnimIdx(void* ghost, int nameIdx, bool loop, float easeIn, int channel) {
     if (!ghost || nameIdx < 0) return -1;
     ScriptParams p(ScriptFindFunction(ActorClass(), "PlayAnimationOnChannelFlatEaseIn"));
-    p.set<int>("Channel", 0);
+    p.set<int>("Channel", channel);
     p.set<FNameRaw>("AnimationName", { nameIdx, 0 });
     p.set<float>("EaseInTime", easeIn);
     p.set<int>("Flags", loop ? 8 /*kCAIF_EndBehaviorLoop*/ : 4 /*pause at the end*/);
@@ -124,6 +124,19 @@ int GhostPlayAnimIdx(void* ghost, int nameIdx, bool loop, float easeIn) {
     ScriptParams v(ScriptFindFunction(ActorClass(), "IsAnimationHandleValid"));
     v.set<int>("AnimationInstanceHandle", h);
     return CallOn(ghost, "IsAnimationHandleValid", v) && v.get<int>("ReturnValue") ? h : -1;
+}
+
+float GhostAnimLength(void* ghost, int nameIdx) {
+    if (!ghost || nameIdx < 0) return 0;
+    ScriptParams p(ScriptFindFunction(ActorClass(), "GetAnimationLength"));
+    p.set<FNameRaw>("AnimationName", { nameIdx, 0 });
+    return CallOn(ghost, "GetAnimationLength", p) ? p.get<float>("ReturnValue") : 0;
+}
+bool GhostAnimValid(void* ghost, int nameIdx) {
+    if (!ghost || nameIdx < 0) return false;
+    ScriptParams p(ScriptFindFunction(ActorClass(), "IsAnimationValid"));
+    p.set<FNameRaw>("AnimationName", { nameIdx, 0 });
+    return CallOn(ghost, "IsAnimationValid", p) && p.get<int>("ReturnValue");
 }
 
 void GhostSetAnimRate(void* ghost, int handle, float rate) {
@@ -192,6 +205,29 @@ std::string GhostDevAnimTest(const char* anim) {
     snprintf(buf, sizeof(buf), "anim %s (name %d) -> handle %d, valid %d, len %.2f, weight %.2f", anim, idx, h,
         AnimB(s_testGhost, "IsAnimationHandleValid", h), AnimF(s_testGhost, "GetAnimationLengthAbsolute", h), AnimF(s_testGhost, "GetAnimationWeight", h));
     return buf;
+}
+
+// dev: every animation this stand-in can play whose name starts with one of the prefixes -> coop\anims.txt
+void GhostDevAnimList(void* g) {
+    if (!g) return;
+    wchar_t path[MAX_PATH]; swprintf_s(path, L"%sanims.txt", ModFolder());
+    FILE* f = _wfopen(path, L"w"); if (!f) return;
+    void* valid = ScriptFindFunction(ActorClass(), "IsAnimationValid");
+    void* len = ScriptFindFunction(ActorClass(), "GetAnimationLength");
+    struct FNameRaw { int index, number; };
+    int n = 0;
+    for (int i = 0, c = EngineNameCount(); i < c; ++i) {
+        std::string s = EngineName(i);
+        if (s.size() < 4 || s[2] != '_') continue;
+        ScriptParams p(valid); p.set<FNameRaw>("AnimationName", { i, 0 });
+        if (!ScriptCall(g, valid, p.data.data()) || !p.get<int>("ReturnValue")) continue;
+        ScriptParams l(len); l.set<FNameRaw>("AnimationName", { i, 0 }); ScriptCall(g, len, l.data.data());
+        static void* add = ScriptFindFunction(ActorClass(), "IsAnimationAdditive");
+        ScriptParams ad(add); ad.set<FNameRaw>("AnimationName", { i, 0 }); ScriptCall(g, add, ad.data.data());
+        fprintf(f, "%s %.2f%s\n", s.c_str(), l.get<float>("ReturnValue"), ad.get<int>("ReturnValue") ? " additive" : ""); ++n;
+    }
+    fclose(f);
+    Log("Ghost: dev - %d animations in anims.txt", n);
 }
 
 std::string GhostDevSpawnTest() {
@@ -304,4 +340,17 @@ bool GhostBoneCoords(void* g, const GhostBoneName& n, float out[12], bool socket
     if (!ScriptCall(g, fn, buf)) return false;
     memcpy(out, buf + retOff, 48);
     return true;
+}
+
+void GhostHoldAnim(void* ghost, int handle, float time) {
+    if (!ghost || handle < 0) return;
+    ScriptParams st(ScriptFindFunction(ActorClass(), "SetAnimationCurrentTime")); st.set<int>("AnimationInstanceHandle", handle); st.set<float>("Time", time);
+    CallOn(ghost, "SetAnimationCurrentTime", st);
+    ScriptParams pa(ScriptFindFunction(ActorClass(), "PauseAnimation")); pa.set<int>("AnimationInstanceHandle", handle);
+    CallOn(ghost, "PauseAnimation", pa);
+}
+void GhostStopAnim(void* ghost, int handle) {
+    if (!ghost || handle < 0) return;
+    ScriptParams p(ScriptFindFunction(ActorClass(), "FlatEaseOutAnimation")); p.set<int>("AnimationInstanceHandle", handle); p.set<float>("Time", 0.1f);
+    CallOn(ghost, "FlatEaseOutAnimation", p);
 }
