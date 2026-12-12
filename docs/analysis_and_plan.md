@@ -160,6 +160,17 @@ Little Sisters and scripted sequences will need one-by-one work.
   alarm bots; enemy brains still run in each game. Next: test with two PCs; then consider host-driven movement
   during fights if positions drift too much.
 
+- 2026-12-12: Jack body groundwork (commit 0db8acf, no release yet). Method: we draw our own model ourselves in
+  Direct3D 11 (render.cpp) inside the game's 3D scene - full-size R11G11B10 HDR target + D32S8 depth, drawn just before
+  the first quarter-size HDR target (glow step) - so walls hide it and glow/grading/HUD go on top. Camera = parameters
+  of PlayerCalcView after it runs; lens = UserSettings.HorizontalFOV (+ bHorizontalFOVLock) x zoom
+  (tan(Controller.FovAngle/2)/tan(PlayerController.DefaultFOV/2)); near 10, far 65536 (from the game's VS cb0 c9-c12,
+  c13 = camera). Animation: the hidden stand-in splicer (SetHidden still animates); 73-bone Biped skeleton read with
+  GetHighBoneNameFromIndex/Parent + GetBoneCoords (FNames carry a number: Bip01_Spine#2 etc - pass the full FName).
+  Rest pose = before any animation plays (A-pose, arms ~23 deg down). Plan: our own Jack mesh with its own skeleton
+  (same bone names), retargeted at run time by world-space rotation deltas from the game's rest pose -> no game data
+  shipped. Stick-figure test lines up exactly with the splicer. Next: Jack model in Blender (needs reference pictures).
+
 ## Linux (Bazzite)
 The game runs through Proton. A proxy DLL works there too with the Steam launch option
 `WINEDLLOVERRIDES="dinput8=n,b" %command%` (or whichever DLL name we proxy).
