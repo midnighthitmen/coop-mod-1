@@ -118,8 +118,10 @@ static void ProbeTick(const std::string& wantMesh) {
 static RModelInfo s_model;
 static bool s_modelTried = false;
 
+struct Held { void* actor = nullptr; int index = -1; std::string mesh; GhostBoneName socket; int flip = 0; };   // the weapon model in a body's hand
 struct Tracked {
     void* actor = nullptr; int index = -1; std::string mesh;
+    Held held;
     std::vector<int> map;          // our bone -> stand-in bone (in Rest order), -1 if it has none
     bool mapped = false, hidden = false;
     std::vector<GhostBoneName> names; std::vector<int> parents;   // stick-figure test
@@ -128,12 +130,157 @@ static std::map<void*, Tracked> s_bodies;
 static std::vector<void*> s_ghostList;
 static Tracked s_testBody;
 
-void BodySetGhosts(const std::vector<void*>& actors) {
-    s_ghostList = actors;
+// ---------- the weapon in the hand: the game's own third-person model of it, on the stand-in's grip bone ----------
+// Each player weapon -> the model we show in a hand and the spot on the stand-in's skeleton it sits on. Splicers have
+// their own pistol and wrench, made for their "Pistol" and "MeleePipe" spots; the other guns use the player's model
+// on the pistol spot (they all have a pistol grip). Only names from this list are ever looked up.
+struct WeaponLook { const char* cls; const char* model; bool skeletal; const char* socket; const char* fallback; int flip = 0; };   // flip: 1 = half turn about the spot's Y axis, 2 = about its Z axis
+static const WeaponLook kLooks[] = {
+    { "Wrench",          "WP_AI_Wrench.WP_AI_Wrench",                         false, "MeleePipe", "WP_Wrench.WP_WrenchMesh" },
+    { "Pistol",          "WP_AI_Pistol.WP_AI_Pistol",                         false, "Pistol",    nullptr },
+    { "MachineGun",      "WP_TommyGun.TommyGunMESH",                          true,  "Pistol",    nullptr, 1 },
+    { "Shotgun",         "WP_Shotgun.WP_ShotgunMesh",                         true,  "Pistol",    nullptr, 2 },
+    { "GrenadeLauncher", "WP_GrenadeLauncher.WP_GrenadeLauncherMesh",         true,  "Pistol",    nullptr, 1 },
+    { "ChemicalThrower", "WP_ChemicalThrower.WP_ChemicalThrowerMesh",         true,  "Pistol",    nullptr, 2 },
+    { "Crossbow",        "WP_Crossbow.WP_CrossbowMesh",                       true,  "Pistol",    nullptr, 1 },
+};
+static const WeaponLook* LookFor(const std::string& cls) {
+    for (auto& l : kLooks) if (cls == l.cls) return &l;
+    return nullptr;
+}
+
+static void* FindMesh(const std::string& path, bool skeletal) {
+    void* cls = EngineFindClass("Engine", skeletal ? "SkeletalMesh" : "StaticMesh");
+    if (!cls) return nullptr;
+    size_t dot = path.rfind('.');
+    std::string name = dot == std::string::npos ? path : path.substr(dot + 1);
+    for (int i = 0, n = EngineObjectCount(); i < n; ++i) {
+        void* o = EngineObject(i);
+        if (o && EngineObjectClass(o) == cls && EngineObjectName(o) == name && EnginePath(o) == path) return o;
+    }
+    // not loaded in this level: ask the game to load it
+    ScriptParams p(ScriptFindFunction(EngineFindClass("Core", "Object"), "DynamicLoadObject"));
+    if (!p.ok()) return nullptr;
+    std::wstring w(path.begin(), path.end());
+    struct FStr { const wchar_t* d; int n, m; } fs{ w.c_str(), (int)w.size() + 1, (int)w.size() + 1 };
+    p.set<FStr>("ObjectName", fs); p.set<void*>("ObjectClass", cls); p.set<int>("MayFail", 1);
+    ScriptCall(LocalPlayerController(), p.function, p.data.data());
+    return p.get<void*>("ReturnValue");
+}
+static void DropHeld(Held& h) { if (h.actor && EngineObject(h.index) == h.actor) GhostDestroy(h.actor); h = Held(); }
+static void UpdateHeld(Tracked& t, const std::string& want) {
+    if (t.held.actor && EngineObject(t.held.index) != t.held.actor) t.held = Held();
+    if (want == t.held.mesh && (t.held.actor || want.empty())) return;
+    static std::set<std::string> failed;
+    DropHeld(t.held);
+    t.held.mesh = want;
+    const WeaponLook* look = LookFor(want);
+    if (!look || failed.count(want)) return;
+    bool skel = look->skeletal;
+    void* mesh = FindMesh(look->model, skel);
+    if (!mesh && look->fallback) mesh = FindMesh(look->fallback, skel = false);
+    if (!mesh) { failed.insert(want); Log("Body: no model for %s - empty hands", want.c_str()); return; }
+    RVec l = ActorLoc(t.actor);
+    void* a = GhostSpawn(Vec3{ l.x, l.y, l.z }, Rot3{});
+    if (!a) return;
+    if (skel) {
+        ScriptParams lm(ScriptFindFunction(ActorClass(), "LinkMesh")); lm.set<void*>("newMesh", mesh);
+        ScriptCall(a, lm.function, lm.data.data());
+    } else {
+        ScriptParams dt(ScriptFindFunction(ActorClass(), "SetDrawType")); dt.set<unsigned char>("NewDrawType", 8);   // DT_StaticMesh
+        ScriptCall(a, dt.function, dt.data.data());
+        ScriptParams sm(ScriptFindFunction(ActorClass(), "SetStaticMesh")); sm.set<void*>("NewStaticMesh", mesh);
+        ScriptCall(a, sm.function, sm.data.data());
+    }
+    t.held.actor = a; t.held.index = ObjIdx(a); t.held.socket = { NameIndex(look->socket), 0 }; t.held.flip = look->flip;
+    Log("Body: holding %s (%s)", want.c_str(), EnginePath(mesh).c_str());
+}
+
+// dev: put this weapon (already owned) in the local player's hands
+void BodyDevEquip(void* pawn, const char* cls) {
+    void* c = EngineFindClass("ShockGame", cls);
+    if (!pawn || !c) { Log("Body: dev equip: no %s", cls); return; }
+    int ownerOff = EnginePropertyOffset(ActorClass(), "Owner");
+    for (int i = 0, n = EngineObjectCount(); i < n; ++i) {
+        void* o = EngineObject(i);
+        if (!o || !EngineIsA(o, c) || !EngineIsInstance(o) || Rd<void*>(o, ownerOff) != pawn) continue;
+        ScriptParams p(ScriptFindFunction(EngineFindClass("ShockGame", "ShockPlayer"), "Equip"));
+        p.set<void*>("theHoldable", o); p.set<int>("forceSwitch", 1);
+        bool ok = ScriptCall(pawn, p.function, p.data.data());
+        Log("Body: dev equip %s: %s", cls, ok ? "ok" : "failed");
+        return;
+    }
+    // not owned: make one and hand it over the way the game adds a picked-up weapon
+    ScriptParams sp(ScriptFindFunction(ActorClass(), "Spawn"));
+    sp.set<void*>("SpawnClass", c); sp.set<void*>("SpawnOwner", pawn); sp.set<int>("bNoCollisionFail", 1);
+    ScriptCall(pawn, sp.function, sp.data.data());
+    void* w = sp.get<void*>("ReturnValue");
+    if (!w) { Log("Body: dev equip: could not make a %s", cls); return; }
+    ScriptParams add(ScriptFindFunction(EngineFindClass("ShockGame", "ShockPlayer"), "PlayerAddAvailableHoldable"));
+    add.set<void*>("inHoldable", w);
+    ScriptCall(pawn, add.function, add.data.data());
+    ScriptParams p(ScriptFindFunction(EngineFindClass("ShockGame", "ShockPlayer"), "Equip"));
+    p.set<void*>("theHoldable", w); p.set<int>("forceSwitch", 1);
+    bool ok = ScriptCall(pawn, p.function, p.data.data());
+    Log("Body: dev made and equipped a %s: %s", cls, ok ? "ok" : "failed");
+}
+
+// The game is about to save: none of our helper actors (stand-in bodies, the weapons in their hands, the pose probe)
+// may end up in the save - loading it would bring back stray splicers and floating guns. They come back by themselves.
+bool BodyOnProcessEvent(void* obj, void* func) {
+    static int preSave = -1;
+    if (preSave == -1) { if (!EngineReady()) return false; preSave = NameIndex("PreLevelSave"); if (preSave < 0) preSave = -2; }
+    if (preSave < 0 || !func || !obj || *(int*)((char*)func + Engine().objName) != preSave) return false;
+    bool ours = obj == s_probe.actor;
+    for (void* a : s_ghostList) ours |= a == obj;
+    for (auto& b : s_bodies) ours |= b.second.held.actor == obj;
+    if (!ours) return false;
+    if (obj == s_probe.actor) s_probe = Probe();
+    for (auto& b : s_bodies) if (b.second.held.actor == obj) b.second.held = Held();
+    GhostDestroy(obj);
+    Log("Body: game is saving - a helper body/weapon removed (back in a moment)");
+    return true;
+}
+
+void BodyHeldWeapon(void* pawn, char* out, int size) {
+    out[0] = 0;
+    static void* pawnCls = EngineFindClass("ShockGame", "ShockPawn");
+    static void* weaponCls = EngineFindClass("ShockGame", "Weapon");
+    static int holdOff = EnginePropertyOffset(pawnCls, "ActiveHoldable");
+    static int handsOff = EnginePropertyOffset(pawnCls, "Hands");
+    static void* handsCls = EngineFindClass("ShockGame", "Hands");
+    static int curOff = EnginePropertyOffset(handsCls, "CurrentHoldable");
+    static BoolProp weaponMode = EngineBoolProperty(handsCls, "bIsInWeaponMode");
+    if (!weaponCls) return;
+    // Only in weapon mode (in plasmid mode the hands show a plasmid). The game sets ActiveHoldable when the
+    // equip animation is done; while switching, the weapon coming up is PendingHoldable (right after it).
+    void* hands = handsOff > 0 ? Rd<void*>(pawn, handsOff) : nullptr;
+    if (hands && EngineIsA(hands, handsCls) && !EngineReadBool(hands, weaponMode)) return;
+    static int pendOff = EnginePropertyOffset(pawnCls, "PendingHoldable");
+    void* h = holdOff > 0 ? Rd<void*>(pawn, holdOff) : nullptr;
+    if (!h && pendOff > 0) h = Rd<void*>(pawn, pendOff);
+    if (!h && hands && curOff > 0) h = Rd<void*>(hands, curOff);
+    if (!h || !EngineIsA(h, weaponCls)) return;   // nothing -> empty hands
+    for (auto& l : kLooks) {
+        void* c = EngineFindClass("ShockGame", l.cls);
+        if (c && EngineIsA(h, c)) { snprintf(out, size, "%s", l.cls); return; }
+    }
+}
+
+void BodySetGhosts(const std::vector<BodyGhost>& ghosts) {
+    s_ghostList.clear();
+    for (auto& g : ghosts) s_ghostList.push_back(g.actor);
     for (auto it = s_bodies.begin(); it != s_bodies.end();) {
-        bool keep = false; for (void* a : actors) keep |= a == it->first;
+        bool keep = false; for (auto& g : ghosts) keep |= g.actor == it->first;
+        if (!keep) DropHeld(it->second.held);
         it = keep ? std::next(it) : s_bodies.erase(it);
     }
+    for (auto& g : ghosts) {
+        Tracked& t = s_bodies[g.actor];
+        if (!t.actor) { t.actor = g.actor; t.index = ObjIdx(g.actor); t.mesh = MeshName(g.actor); }
+        UpdateHeld(t, g.weapon);
+    }
+    std::vector<void*> actors = s_ghostList;
     // a stand-in model we don't know the resting pose of yet -> measure it
     std::string want;
     if (s_model.ok) for (void* a : actors) { std::string m = MeshName(a); if (!m.empty() && !s_rest.count(m) && !s_probeFailed.count(m)) { want = m; break; } }
@@ -151,6 +298,33 @@ static bool ReadStick(Tracked& t, RBody& out) {
 // Our bone i follows the stand-in bone it is named after: it turns by the same amount (in the world) as that bone has
 // turned away from its resting pose. Positions come from our own skeleton (so our proportions stay ours), starting at
 // the pelvis, which goes where the stand-in's pelvis is.
+// Unreal rotation (pitch, yaw, roll in 65536ths of a turn) whose X, Y, Z axes are the given ones.
+static Rot3 AxesRot(const RVec& x, const RVec& y, const RVec& z) {
+    const float k = 65536.0f / 6.2831853f;
+    float yaw = atan2f(x.y, x.x), pitch = atan2f(x.z, sqrtf(x.x * x.x + x.y * x.y));
+    RVec sy{ -sinf(yaw), cosf(yaw), 0 };   // Y axis without roll
+    float roll = atan2f(z.x * sy.x + z.y * sy.y + z.z * sy.z, y.x * sy.x + y.y * sy.y + y.z * sy.z);
+    return Rot3{ (int)lrintf(pitch * k), (int)lrintf(yaw * k), (int)lrintf(roll * k) };
+}
+// The weapon goes where the stand-in's weapon spot is, moved by as much as our right hand is away from its right hand.
+// No hand of ours (our model isn't drawn, the stand-in is shown): the weapon goes on the stand-in's own spot.
+static void PlaceHeld(Tracked& t, const RVec* ourHand) {
+    if (!t.held.actor || EngineObject(t.held.index) != t.held.actor || EngineObject(t.index) != t.actor) return;
+    static GhostBoneName handName{ NameIndex("Bip01_R_Hand"), 0 };
+    float g[12], h[12];
+    if (t.held.socket.index <= 0 || !GhostBoneCoords(t.actor, t.held.socket, g, true)) return;
+    Vec3 at{ g[0], g[1], g[2] };
+    if (ourHand && handName.index > 0 && GhostBoneCoords(t.actor, handName, h)) at = { g[0] - h[0] + ourHand->x, g[1] - h[1] + ourHand->y, g[2] - h[2] + ourHand->z };
+    RVec x{ g[3], g[4], g[5] }, y{ g[6], g[7], g[8] }, z{ g[9], g[10], g[11] };
+    if (t.held.flip == 1) { x = { -x.x, -x.y, -x.z }; z = { -z.x, -z.y, -z.z }; }
+    if (t.held.flip == 2) { x = { -x.x, -x.y, -x.z }; y = { -y.x, -y.y, -y.z }; }
+    Rot3 r = AxesRot(x, y, z);
+    static void* setLoc = ScriptFindFunction(ActorClass(), "SetLocation");
+    static void* setRot = ScriptFindFunction(ActorClass(), "SetRotation");
+    ScriptParams pl(setLoc); pl.set<Vec3>("NewLocation", at); ScriptCall(t.held.actor, pl.function, pl.data.data());
+    ScriptParams pr(setRot); pr.set<Rot3>("NewRotation", r); ScriptCall(t.held.actor, pr.function, pr.data.data());
+}
+
 static bool Pose(Tracked& t, RBody& out) {
     if (EngineObject(t.index) != t.actor) return false;
     auto rit = s_rest.find(t.mesh);
@@ -196,6 +370,9 @@ static bool Pose(Tracked& t, RBody& out) {
         m[4] = r.c[0].y; m[5] = r.c[1].y; m[6] = r.c[2].y; m[7] = tr.y;
         m[8] = r.c[0].z; m[9] = r.c[1].z; m[10] = r.c[2].z; m[11] = tr.z;
     }
+    static int ourHand = -2;
+    if (ourHand == -2) { ourHand = -1; for (int i = 0; i < nb; ++i) if (_stricmp(s_model.names[i].c_str(), "Bip01_R_Hand") == 0) ourHand = i; }
+    if (ourHand >= 0) PlaceHeld(t, &pos[ourHand]);
     return true;
 }
 
@@ -242,6 +419,7 @@ void BodyAfterProcessEvent(void* obj, void* func, void* parms) {
         bool ok = s_model.ok && Pose(t, b);
         if (ok != t.hidden && EngineObject(t.index) == a) { SetHiddenActor(a, ok); t.hidden = ok; }   // our body replaces the stand-in
         if (ok) bodies.push_back(std::move(b));
+        else PlaceHeld(t, nullptr);
     }
     if (s_test) {
         void* g = GhostDevTestActor();

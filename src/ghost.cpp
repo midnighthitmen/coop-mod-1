@@ -292,14 +292,15 @@ bool GhostSkeleton(void* g, std::vector<GhostBoneName>& names, std::vector<int>&
     return !names.empty();
 }
 
-bool GhostBoneCoords(void* g, const GhostBoneName& n, float out[12]) {
+bool GhostBoneCoords(void* g, const GhostBoneName& n, float out[12], bool socket) {
     static void* fn = ScriptFindFunction(ActorClass(), "GetBoneCoords");
     static ScriptParams tmpl(fn);
-    static int nameOff = tmpl.offsetOf("BoneName"), retOff = tmpl.offsetOf("ReturnValue");
+    static int nameOff = tmpl.offsetOf("BoneName"), retOff = tmpl.offsetOf("ReturnValue"), sockOff = tmpl.offsetOf("bGetSocketCoords");
     if (!fn || nameOff < 0 || retOff < 0) return false;
     unsigned char buf[256] = {};
     if (tmpl.data.size() > sizeof(buf)) return false;
     memcpy(buf + nameOff, &n, 8);
+    if (socket) { if (sockOff < 0) return false; *(int*)(buf + sockOff) = 1; }
     if (!ScriptCall(g, fn, buf)) return false;
     memcpy(out, buf + retOff, 48);
     return true;

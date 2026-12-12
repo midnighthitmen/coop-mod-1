@@ -153,7 +153,7 @@ static void JoinTick(const std::string& myLevel, bool traveling) {
 }
 
 static void ApplyRemoteScript(void* pc, void* pawn, const ScriptMsg& m);
-static bool GiveItem(const ItemMsg& m);
+static bool GiveItem(const ItemMsg& m, bool devAnyClass = false);
 static DWORD s_lastHandPickup = 0;
 static void OnLocalPickup(void* pawn, void* parms);
 static std::set<std::string> s_remoteDone;          // "label|MessageClass" run because of another player (this level)
@@ -188,6 +188,8 @@ static PlayerState s_echoState; static DWORD s_echoRecv = 0; static bool s_echoH
 // walker test: a fake player walking a circle around where I stood
 static float s_walkerSpeed = 0, s_walkerAngle = 0; static Vec3 s_walkerCenter; static bool s_walkerCenterSet = false;
 constexpr uint64_t kWalkerId = 2;
+static std::string s_walkerWeapon;   // dev: what the walker holds
+void WorldSetWalkerWeapon(const char* mesh) { s_walkerWeapon = mesh; Log("World: walker holds '%s'", mesh); }
 
 // overlay snapshot
 static std::mutex s_tagMx;
@@ -347,6 +349,9 @@ void WorldTick() {
         bool scripted = phys == 0 || phys == 9 || (phys == 2 && !hasBase);
         control = !scripted && !EngineReadBool(pc, F.killMove) && !EngineReadBool(pc, F.frozen);
         me.flags = STATE_IN_LEVEL | (control ? STATE_HAS_CONTROL : 0) | (EngineReadBool(pawn, F.crouched) ? STATE_CROUCHED : 0);
+        BodyHeldWeapon(pawn, me.weapon, sizeof(me.weapon));
+        static std::string lastHeld = "?";
+        if (lastHeld != me.weapon) { lastHeld = me.weapon; Log("World: I'm holding %s", me.weapon[0] ? me.weapon : "no weapon"); }
     }
     SessionPublishLocal(me);
 
@@ -436,7 +441,17 @@ void WorldTick() {
         else ++it;
     }
 
-    { std::vector<void*> ga; for (auto& g : s_ghosts) if (GhostAlive(g.second)) ga.push_back(g.second.actor); BodySetGhosts(ga); }
+    {
+        std::vector<BodyGhost> ga;
+        for (auto& g : s_ghosts) {
+            if (!GhostAlive(g.second)) continue;
+            BodyGhost b; b.actor = g.second.actor;
+            for (auto& r : remotes) if (r.steamId == g.first) b.weapon = r.state.weapon;
+            if (g.first == kWalkerId) b.weapon = s_walkerWeapon;
+            ga.push_back(b);
+        }
+        BodySetGhosts(ga);
+    }
 
     // ---- camera snapshot for the overlay ----
     CameraView cam;
@@ -757,9 +772,9 @@ static void OnLocalPickup(void* pawn, void* parms) {
     if (IdentSafe(m.package, 47) && IdentSafe(m.itemClass, 63)) SessionSendItem(m);
 }
 
-static bool GiveItem(const ItemMsg& m) {
+static bool GiveItem(const ItemMsg& m, bool devAnyClass) {
     void* cls = EngineFindClass(m.package, m.itemClass);
-    if (!cls || !SharedItemClass(cls)) { Log("World: another player's item %s.%s isn't known here", m.package, m.itemClass); return false; }
+    if (!cls || (!devAnyClass && !SharedItemClass(cls))) { Log("World: another player's item %s.%s isn't known here", m.package, m.itemClass); return false; }
     static void* giverCls = EngineFindClass("ShockGame", "ActionGiveItemsToPlayer");
     static void* actionCls = EngineFindClass("Scripting", "Action");
     void* giver = nullptr;
@@ -794,9 +809,11 @@ static bool GiveItem(const ItemMsg& m) {
     return ok;
 }
 
+void WorldDevEquip(const char* cls) { BodyDevEquip(LocalPawn(), cls); }
+
 void WorldTestGive(const char* pkg, const char* cls, int amount) {
     ItemMsg m; strncpy(m.package, pkg, sizeof(m.package) - 1); strncpy(m.itemClass, cls, sizeof(m.itemClass) - 1); m.amount = amount;
-    GiveItem(m);
+    GiveItem(m, true);   // dev test: any class (e.g. a weapon)
 }
 
 void WorldDevItemClasses() {

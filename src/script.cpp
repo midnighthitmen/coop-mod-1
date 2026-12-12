@@ -44,7 +44,7 @@ static void Pump() {
 static void __fastcall HookPE(void* self, void* /*edx*/, void* func, void* parms, void* result) {
     if (!s_gameThread) { s_gameThread = GetCurrentThreadId(); Log("Script: game thread is %lu", s_gameThread); }
     Pump();
-    if (GetCurrentThreadId() == s_gameThread && WorldOnProcessEvent(self, func, parms)) return;
+    if (GetCurrentThreadId() == s_gameThread && (WorldOnProcessEvent(self, func, parms) || BodyOnProcessEvent(self, func))) return;
     s_origPE(self, func, parms, result);
     if (GetCurrentThreadId() == s_gameThread) BodyAfterProcessEvent(self, func, parms);
 }
@@ -268,6 +268,8 @@ void DevCommandsPoll() {
             if (sp != std::string::npos) { std::string pk = a.substr(0, sp), c = a.substr(sp + 1); RunOnGameThread([pk, c] { GhostDevSetClass(pk.c_str(), c.c_str()); }); }
             continue;
         }
+        if (l.rfind(L"!equip ", 0) == 0) { std::string a(l.begin() + 7, l.end()); RunOnGameThread([a] { WorldDevEquip(a.c_str()); }); continue; }
+        if (l.rfind(L"!walkerweapon", 0) == 0) { std::string a(l.begin() + (l.size() > 14 ? 14 : l.size()), l.end()); RunOnGameThread([a] { WorldSetWalkerWeapon(a.c_str()); }); continue; }
         if (l.rfind(L"!walker ", 0) == 0) { float sp = 0, ang = 0; swscanf(l.c_str() + 8, L"%f %f", &sp, &ang); RunOnGameThread([sp, ang] { WorldSetWalker(sp, ang); }); continue; }
         if (l.rfind(L"!travel ", 0) == 0) { std::string u(l.begin() + 8, l.end()); RunOnGameThread([u] { WorldTestTravel(u.c_str(), true); }); continue; }
         if (l.rfind(L"!script ", 0) == 0) { std::string a(l.begin() + 8, l.end()); RunOnGameThread([a] { WorldTestScript(a.c_str()); }); continue; }
@@ -313,16 +315,19 @@ void DevCommandsPoll() {
                 std::vector<std::string> props; char pr[64]; const char* q = a.c_str() + used; int u2 = 0;
                 while (sscanf(q, "%63s %n", pr, &u2) == 1) { props.push_back(pr); q += u2; }
                 int shown = 0;
-                for (int i = 0, n = EngineObjectCount(); i < n && shown < 6; ++i) {
+                for (int i = 0, n = EngineObjectCount(); i < n && shown < 30; ++i) {
                     void* o = EngineObject(i);
-                    if (!o || !EngineIsA(o, cls)) continue;
+                    if (!o || !EngineIsA(o, cls) || !EngineIsInstance(o)) continue;
                     std::string line = EngineFullName(o) + ":";
                     for (auto& p : props) {
                         int off = EnginePropertyOffset(cls, p.c_str());
                         BoolProp bp = EngineBoolProperty(cls, p.c_str());
                         uint32_t v = 0; if (off >= 0) EngineRead((uintptr_t)o + off, &v, 4);
                         float f; memcpy(&f, &v, 4);
-                        char b[128]; snprintf(b, sizeof(b), " %s@%d=%d/%.4g%s", p.c_str(), off, (int)v, f, bp.ok() ? (EngineReadBool(o, bp) ? " (bool true)" : " (bool false)") : "");
+                        std::string objName;   // an object pointer? -> its name
+                        int idx = -1;
+                        if (v > 0x10000 && EngineRead((uintptr_t)v + Engine().objIndex, &idx, 4) && idx >= 0 && EngineObject(idx) == (void*)(uintptr_t)v) objName = " " + EngineFullName((void*)(uintptr_t)v);
+                        char b[256]; snprintf(b, sizeof(b), " %s@%d=%d/%.4g%s%s", p.c_str(), off, (int)v, f, objName.c_str(), bp.ok() ? (EngineReadBool(o, bp) ? " (bool true)" : " (bool false)") : "");
                         line += b;
                     }
                     Log("Dev: %s", line.c_str()); ++shown;

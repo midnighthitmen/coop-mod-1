@@ -10,7 +10,8 @@ void WorldTick();                       // called often; does its own timing
 // Dev/testing
 void WorldToggleEcho();                 // a fake "remote player" that copies you 1 s later, standing to your side
 void WorldTestGather();
-void WorldSetWalker(float speed, float startDeg = 0);   // dev: fake player walking a circle (start angle: 180 = facing me)
+void WorldSetWalker(float speed, float startDeg = 0);
+void WorldSetWalkerWeapon(const char* mesh);   // dev: e.g. "Pistol"   // dev: fake player walking a circle (start angle: 180 = facing me)
 void WorldTestTravel(const char* url, bool asIfFromHost);       // a fake player circling you at this speed (0 = off)                 // act as a client that just got "gather here" from a host 6 m in front of you
 
 // Snapshot for the overlay (name tags), safe to call from the overlay thread.
@@ -23,3 +24,4 @@ void WorldTestScript(const char* label);   // dev: act as if another player set 
 void WorldDevVolumes(const char* moveInto);   // dev
 void WorldTestGive(const char* pkg, const char* cls, int amount);   // dev
 void WorldDevItemClasses();   // dev
+void WorldDevEquip(const char* cls);   // dev: !equip Pistol

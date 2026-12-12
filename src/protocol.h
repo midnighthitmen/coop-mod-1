@@ -7,7 +7,7 @@
 #include "ghost.h"
 
 constexpr uint32_t kMagic = 0x4F435342; // "BSCO"
-constexpr uint8_t kProto = 4;           // bump when any message changes
+constexpr uint8_t kProto = 5;           // bump when any message changes
 
 enum : uint8_t {
     PKT_PING = 1, PKT_PONG = 2, PKT_HELLO = 3, PKT_WELCOME = 4, PKT_REJECT = 5,
@@ -41,6 +41,7 @@ struct PlayerState {
     int16_t viewPitch = 0;   // where they're looking (Unreal units)
     uint16_t viewYaw = 0;
     uint8_t flags = 0;
+    char weapon[24] = {};    // the weapon they hold, e.g. "Pistol" ("" = empty hands or a plasmid)
 };
 
 struct PktState { PktHeader h; PlayerState s; };
@@ -64,6 +65,8 @@ inline bool DecodeState(const void* buf, uint32_t size, PlayerState& out) {
     PktState p; memcpy(&p, buf, sizeof(p));
     if (p.h.magic != kMagic || p.h.proto != kProto || p.h.type != PKT_STATE) return false;
     p.s.level[31] = 0;
+    p.s.weapon[23] = 0;
+    for (char* c = p.s.weapon; *c; ++c) if (!((*c >= 'A' && *c <= 'Z') || (*c >= 'a' && *c <= 'z') || (*c >= '0' && *c <= '9') || *c == '_' || *c == '.')) { p.s.weapon[0] = 0; break; }
     // reject nonsense numbers (NaN, absurd coordinates)
     const float* f = &p.s.loc.x;
     for (int i = 0; i < 6; ++i) if (!(f[i] > -1e7f && f[i] < 1e7f)) return false;

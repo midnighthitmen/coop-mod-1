@@ -179,6 +179,15 @@ Little Sisters and scripted sequences will need one-by-one work.
   from the pelvis; GPU skinning; light = the scene picture around the body (512x512 copy + mips, average +
   per-direction), knit pattern on the sweater. The stand-in is hidden only while Jack is drawn (fallback: stand-in).
   User chose the dark sweater (like Jack's arms in BioShock 1).
+- 2026-12-12: v0.12.0 weapon in Jack's hand. The player's weapon: PlayerHands in weapon mode -> pawn ActiveHoldable
+  (set when the equip animation ends), else PendingHoldable. Its class name (Wrench, Pistol, MachineGun, Shotgun,
+  GrenadeLauncher, ChemicalThrower, Crossbow) goes in the player state (protocol 5); a fixed table maps it to a
+  model: splicers' WP_AI_Pistol / WP_AI_Wrench static meshes on their "Pistol" / "MeleePipe" sockets, the player's
+  skeletal weapon meshes (Weapon.WeaponModel) on the "Pistol" socket turned half round (they face the other way).
+  Splicer meshes here (Agg_Toasty) have only Rgrip / Pistol / MeleePipe sockets. GetBoneCoords(name, true) gives
+  socket coords. Shown as a SkeletalDecoration moved each frame to socket + (our hand - stand-in hand); attaching
+  to the hidden stand-in hides it too. Our helper actors (stand-ins, weapons, probe) are destroyed on
+  PreLevelSave so saves stay clean (checked: save + load, no strays).
 
 ## Linux (Bazzite)
 The game runs through Proton. A proxy DLL works there too with the Steam launch option
