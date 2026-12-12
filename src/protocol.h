@@ -15,7 +15,8 @@ enum : uint8_t {
     PKT_SYNC_REQ = 9,   // client -> host: "send me your game so I can join it"
     PKT_FILE_BEGIN = 10,// host -> client: a save file follows
     PKT_FILE_CHUNK = 11,
-    PKT_SCRIPT = 12,    // a level script (scripted sequence) a player set off: run it for everyone    // level change: client -> host ("I triggered a level change"), host -> everyone ("go here")
+    PKT_SCRIPT = 12,
+    PKT_ITEM = 13,      // a player picked up a quest item / audio diary: everyone gets one    // a level script (scripted sequence) a player set off: run it for everyone    // level change: client -> host ("I triggered a level change"), host -> everyone ("go here")
 };
 
 enum : uint8_t {
@@ -169,6 +170,22 @@ inline bool DecodeScript(const void* buf, uint32_t size, ScriptMsg& out) {
     if (!IdentSafe(p.m.level, 31) || !IdentSafe(p.m.label, 63) || !IdentSafe(p.m.message, 47)) return false;
     const float* f = &p.m.loc.x;
     for (int i = 0; i < 3; ++i) if (!(f[i] > -1e7f && f[i] < 1e7f)) return false;
+    out = p.m;
+    return true;
+}
+
+// ---- shared quest items ----
+#pragma pack(push, 1)
+struct ItemMsg { char package[48] = {}; char itemClass[64] = {}; int32_t amount = 0; };
+struct PktItem { PktHeader h; ItemMsg m; };
+#pragma pack(pop)
+inline PktItem EncodeItem(const ItemMsg& m) { PktItem p; p.h = { kMagic, kProto, PKT_ITEM }; p.m = m; return p; }
+inline bool DecodeItem(const void* buf, uint32_t size, ItemMsg& out) {
+    if (size != sizeof(PktItem)) return false;
+    PktItem p; memcpy(&p, buf, sizeof(p));
+    if (p.h.magic != kMagic || p.h.proto != kProto || p.h.type != PKT_ITEM) return false;
+    p.m.package[47] = 0; p.m.itemClass[63] = 0;
+    if (!IdentSafe(p.m.package, 47) || !IdentSafe(p.m.itemClass, 63) || p.m.amount <= 0 || p.m.amount > 999) return false;
     out = p.m;
     return true;
 }

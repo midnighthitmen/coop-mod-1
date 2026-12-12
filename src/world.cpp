@@ -151,6 +151,9 @@ static void JoinTick(const std::string& myLevel, bool traveling) {
 }
 
 static void ApplyRemoteScript(void* pc, void* pawn, const ScriptMsg& m);
+static bool GiveItem(const ItemMsg& m);
+static DWORD s_lastHandPickup = 0;
+static void OnLocalPickup(void* pawn, void* parms);
 static std::set<std::string> s_remoteDone;          // "label|MessageClass" run because of another player (this level)
 static std::map<std::string, void*> s_scriptByLabel; // this level's scripts
 static std::map<std::string, int> s_scriptIdx;
@@ -320,6 +323,7 @@ void WorldTick() {
     if (pc && !s_level.empty()) TravelTick(pc, s_level);
     JoinTick(s_level, !s_travelSeen.empty());
     { ScriptMsg sm; while (SessionPopScript(sm)) ApplyRemoteScript(pc, pawn, sm); }
+    if (pawn && s_hadControl) { ItemMsg im; while (SessionPopItem(im)) GiveItem(im); }
 
     // ---- my state ----
     PlayerState me;
@@ -603,6 +607,21 @@ static void OnScriptStarted(void* script) {
 bool WorldOnProcessEvent(void* obj, void* func, void* parms) {
     if (!SR.ok) { static DWORD last = 0; if (GetTickCount() - last > 2000) { last = GetTickCount(); InitScriptRefs(); } if (!SR.ok) return false; }
     if (func == SR.beginState) { OnScriptStarted(obj); return false; }
+    static void* pickupFn = nullptr; static bool pickupInit = false;
+    if (!pickupInit) { pickupInit = true; void* sp = EngineFindClass("ShockGame", "ShockPlayer"); pickupFn = sp ? ScriptFindFunction(sp, "OnPickedUpInventoryItem") : nullptr; }
+    if (func == pickupFn && obj == LocalPawn()) { OnLocalPickup(obj, parms); return false; }
+    // picking things up by hand: using a pickup in the level, or taking items from a container
+    static void *pickupCls = nullptr, *onUsed = nullptr, *collectSlot = nullptr, *collectAll = nullptr, *takeAll = nullptr; static bool handInit = false;
+    if (!handInit) {
+        handInit = true;
+        pickupCls = EngineFindClass("ShockGame", "Pickup");
+        onUsed = pickupCls ? ScriptFindFunction(pickupCls, "OnUsed") : nullptr;
+        void* spc = EngineFindClass("ShockGame", "ShockPlayerController"), *sp = EngineFindClass("ShockGame", "ShockPlayer");
+        collectSlot = spc ? ScriptFindFunction(spc, "CollectContainerItemInSlot") : nullptr;
+        collectAll = spc ? ScriptFindFunction(spc, "CollectAllContainerItems") : nullptr;
+        takeAll = sp ? ScriptFindFunction(sp, "TakeAll") : nullptr;
+    }
+    if (func && (func == onUsed || func == collectSlot || func == collectAll || func == takeAll)) s_lastHandPickup = GetTickCount();
     if (func == SR.onMessage && !s_remoteDone.empty()) {
         void* msg = nullptr; EngineRead((uintptr_t)parms, &msg, 4);
         if (!msg) return false;
@@ -680,4 +699,106 @@ void WorldDevVolumes(const char* moveInto) {
     }
     if (f) { fclose(f); Log("World: dev - wrote volumes.txt"); }
     else Log("World: dev - volume %s not found", moveInto);
+}
+
+// ---------- shared quest items ----------
+// Quest items and audio diaries one player picks up are given to everyone (through the game's own scripted
+// "give items to player" action, so each game's quest scripts react as if picked up there).
+static bool s_givingRemote = false;
+
+static bool ClassIsChildOf(void* cls, void* parent) {
+    for (int d = 0; cls && d < 64; ++d) {
+        if (cls == parent) return true;
+        uintptr_t sup = 0; EngineRead((uintptr_t)cls + Engine().structSuper, &sup, 4); cls = (void*)sup;
+    }
+    return false;
+}
+
+// Audio diaries are shared only when picked up by hand (a pickup in the level, or taken from a container):
+// radio messages are QuestLogs too, but scripts hand them out, and those scripts are shared already.
+
+static bool IsQuestLog(void* cls) {
+    static void* questLog = EngineFindClass("ShockGame", "QuestLog");
+    return questLog && ClassIsChildOf(cls, questLog);
+}
+
+static bool SharedItemClass(void* cls) {
+    static void* questItem = EngineFindClass("ShockGame", "QuestItem");
+    if (!cls) return false;
+    return (questItem && ClassIsChildOf(cls, questItem)) || IsQuestLog(cls);
+}
+
+static void OnLocalPickup(void* pawn, void* parms) {
+    struct { void* cls; int amount; } p{};
+    EngineRead((uintptr_t)parms, &p, sizeof(p));
+    if (!p.cls || p.amount <= 0) return;
+    std::string name = EngineObjectName(p.cls), pkg = EngineLevelName(p.cls);
+    bool shareable = SharedItemClass(p.cls) && (!IsQuestLog(p.cls) || GetTickCount() - s_lastHandPickup < 3000);
+    bool settled = s_hadControl && GetTickCount() - s_controlSince > 3000;   // not the carried items restored at level start
+    Log("World: picked up %s.%s x%d%s", pkg.c_str(), name.c_str(), p.amount,
+        s_givingRemote ? " (given for another player)" : (shareable && settled ? " -> sharing" : ""));
+    if (s_givingRemote || !shareable || !settled || !SessionActive()) return;
+    ItemMsg m;
+    strncpy(m.package, pkg.c_str(), sizeof(m.package) - 1);
+    strncpy(m.itemClass, name.c_str(), sizeof(m.itemClass) - 1);
+    m.amount = p.amount;
+    if (IdentSafe(m.package, 47) && IdentSafe(m.itemClass, 63)) SessionSendItem(m);
+}
+
+static bool GiveItem(const ItemMsg& m) {
+    void* cls = EngineFindClass(m.package, m.itemClass);
+    if (!cls || !SharedItemClass(cls)) { Log("World: another player's item %s.%s isn't known here", m.package, m.itemClass); return false; }
+    static void* giverCls = EngineFindClass("ShockGame", "ActionGiveItemsToPlayer");
+    static void* actionCls = EngineFindClass("Scripting", "Action");
+    void* giver = nullptr;
+    for (int i = 0, n = EngineObjectCount(); i < n && !giver; ++i) {
+        void* o = EngineObject(i);
+        if (o && giverCls && EngineObjectClass(o) == giverCls && EngineIsInstance(o)) giver = o;
+    }
+    if (!giver) { Log("World: no way to give items in this level (no give action)"); return false; }
+    int clsOff = EnginePropertyOffset(giverCls, "ItemClass"), sizeOff = EnginePropertyOffset(giverCls, "StackSize");
+    int parentOff = EnginePropertyOffset(actionCls, "parentScript");
+    void* fn = ScriptFindFunction(giverCls, "execute");
+    if (clsOff <= 0 || sizeOff <= 0 || parentOff <= 0 || !fn) return false;
+    uintptr_t oldCls = 0, oldParent = 0; int oldSize = 0;
+    EngineRead((uintptr_t)giver + clsOff, &oldCls, 4); EngineRead((uintptr_t)giver + sizeOff, &oldSize, 4); EngineRead((uintptr_t)giver + parentOff, &oldParent, 4);
+    if (!oldParent) {   // the action needs a script to belong to; use any script of this level
+        for (int i = 0, n = EngineObjectCount(); i < n && !oldParent; ++i) {
+            void* o = EngineObject(i);
+            if (o && SR.scriptCls && EngineIsA(o, SR.scriptCls) && EngineIsInstance(o) && EngineLevelName(o) == s_level) {
+                uintptr_t sp = (uintptr_t)o; EngineWrite((uintptr_t)giver + parentOff, &sp, 4); oldParent = 0; break;
+            }
+        }
+    }
+    uintptr_t newCls = (uintptr_t)cls; int amount = m.amount;
+    EngineWrite((uintptr_t)giver + clsOff, &newCls, 4); EngineWrite((uintptr_t)giver + sizeOff, &amount, 4);
+    ScriptParams p(fn);
+    s_givingRemote = true;
+    bool ok = ScriptCall(giver, fn, p.data.empty() ? nullptr : p.data.data());
+    s_givingRemote = false;
+    EngineWrite((uintptr_t)giver + clsOff, &oldCls, 4); EngineWrite((uintptr_t)giver + sizeOff, &oldSize, 4);
+    EngineWrite((uintptr_t)giver + parentOff, &oldParent, 4);
+    Log("World: received %s x%d from another player (%s)", m.itemClass, m.amount, ok ? "ok" : "failed");
+    return ok;
+}
+
+void WorldTestGive(const char* pkg, const char* cls, int amount) {
+    ItemMsg m; strncpy(m.package, pkg, sizeof(m.package) - 1); strncpy(m.itemClass, cls, sizeof(m.itemClass) - 1); m.amount = amount;
+    GiveItem(m);
+}
+
+void WorldDevItemClasses() {
+    wchar_t path[MAX_PATH]; swprintf_s(path, L"%sitem_classes.txt", ModFolder());
+    FILE* f = _wfopen(path, L"w"); if (!f) return;
+    static void* classCls = EngineFindClass("Core", "Class");
+    int n = 0;
+    for (int i = 0, c = EngineObjectCount(); i < c; ++i) {
+        void* o = EngineObject(i);
+        if (!o || EngineObjectClass(o) != classCls || !SharedItemClass(o)) continue;
+        uintptr_t sup = 0; EngineRead((uintptr_t)o + Engine().structSuper, &sup, 4);
+        fprintf(f, "%s.%s (parent %s)\n", EngineLevelName(o).c_str(), EngineObjectName(o).c_str(), sup ? EngineObjectName((void*)sup).c_str() : "?");
+        ++n;
+    }
+    fclose(f);
+    Log("World: dev - %d shared item classes in item_classes.txt", n);
 }

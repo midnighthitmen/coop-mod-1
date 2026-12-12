@@ -77,4 +77,6 @@ void SessionSendTravel(const TravelMsg& t);   // client -> host, host -> everyon
 bool SessionPopTravel(TravelMsg& out);
 void SessionRequestSync();
 void SessionSendScript(const ScriptMsg& m);
-bool SessionPopScript(ScriptMsg& out);                    // client: ask the host for its game (save) to load                       // 0 = host, 1..3 = others
+bool SessionPopScript(ScriptMsg& out);
+void SessionSendItem(const ItemMsg& m);
+bool SessionPopItem(ItemMsg& out);                    // client: ask the host for its game (save) to load                       // 0 = host, 1..3 = others

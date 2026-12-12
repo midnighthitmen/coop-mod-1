@@ -269,6 +269,12 @@ void DevCommandsPoll() {
         if (l.rfind(L"!script ", 0) == 0) { std::string a(l.begin() + 8, l.end()); RunOnGameThread([a] { WorldTestScript(a.c_str()); }); continue; }
         if (l == L"!volumes") { RunOnGameThread([] { WorldDevVolumes(nullptr); }); continue; }
         if (l.rfind(L"!intovolume ", 0) == 0) { std::string a(l.begin() + 12, l.end()); RunOnGameThread([a] { WorldDevVolumes(a.c_str()); }); continue; }
+        if (l.rfind(L"!give ", 0) == 0) {   // "!give Package Class amount"
+            std::string a(l.begin() + 6, l.end()); char pk[64] = {}, cl[64] = {}; int n = 1;
+            if (sscanf(a.c_str(), "%63s %63s %d", pk, cl, &n) >= 2) { std::string P = pk, C = cl; RunOnGameThread([P, C, n] { WorldTestGive(P.c_str(), C.c_str(), n); }); }
+            continue;
+        }
+        if (l == L"!itemclasses") { RunOnGameThread([] { WorldDevItemClasses(); }); continue; }
         if (l == L"!synctest") { SyncDevLoopback(); continue; }
         if (l.rfind(L"!sleep ", 0) == 0) { Sleep(_wtoi(l.c_str() + 7) * 1000); continue; }   // dev: pause between commands
         if (l.rfind(L"!anim ", 0) == 0) {

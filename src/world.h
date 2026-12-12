@@ -21,3 +21,5 @@ void WorldGetTags(CameraView& cam, std::vector<NameTag>& tags);
 bool WorldOnProcessEvent(void* obj, void* func, void* parms);   // every script call from the engine; true = don't run it
 void WorldTestScript(const char* label);   // dev: act as if another player set off this level script
 void WorldDevVolumes(const char* moveInto);   // dev
+void WorldTestGive(const char* pkg, const char* cls, int amount);   // dev
+void WorldDevItemClasses();   // dev

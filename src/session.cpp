@@ -87,6 +87,7 @@ static std::vector<RemotePlayer> s_remotes;
 static std::vector<GatherMsg> s_gathersIn;
 static std::vector<TravelMsg> s_travelsIn;
 static std::vector<ScriptMsg> s_scriptsIn;
+static std::vector<ItemMsg> s_itemsIn;
 static std::atomic<int> s_localSlot{ 0 };
 static std::atomic<bool> s_active{ false };
 struct Outgoing { bool toHostOnly; std::vector<unsigned char> bytes; };
@@ -363,6 +364,15 @@ static void ReadPackets(SteamApi* s) {
         }
         if (h->type == PKT_SYNC_REQ && s_isHost && size == sizeof(PktHeader)) { SyncOnRequest(from); continue; }
         if ((h->type == PKT_FILE_BEGIN || h->type == PKT_FILE_CHUNK) && !s_isHost && p->isHost) { SyncOnPacket(from, buf, size); continue; }
+        if (h->type == PKT_ITEM) {
+            ItemMsg m;
+            if (!DecodeItem(buf, size, m)) continue;
+            if (s_isHost) { for (auto& q : s_players) if (!q.isLocal && q.welcomed && q.steamId != from) SendTo(s, q.steamId, buf, size, kSendReliable); }
+            else if (!p->isHost) continue;
+            std::lock_guard<std::mutex> l(s_gmx);
+            if (s_itemsIn.size() < 64) s_itemsIn.push_back(m);
+            continue;
+        }
         if (h->type == PKT_SCRIPT) {
             ScriptMsg m;
             if (!DecodeScript(buf, size, m)) continue;
@@ -512,7 +522,7 @@ void SessionLeave() {
     s_isHost = false;
     s_waitingForPassword = false;
     s_players.clear();
-    { std::lock_guard<std::mutex> l(s_gmx); s_remotes.clear(); s_gathersIn.clear(); s_travelsIn.clear(); s_scriptsIn.clear(); s_outQueue.clear(); }
+    { std::lock_guard<std::mutex> l(s_gmx); s_remotes.clear(); s_gathersIn.clear(); s_travelsIn.clear(); s_scriptsIn.clear(); s_itemsIn.clear(); s_outQueue.clear(); }
     SyncReset();
     SetStatus(SessionState::Offline, "Not in a co-op session");
 }
@@ -599,6 +609,20 @@ bool SessionPopScript(ScriptMsg& out) {
     if (s_scriptsIn.empty()) return false;
     out = s_scriptsIn.front();
     s_scriptsIn.erase(s_scriptsIn.begin());
+    return true;
+}
+
+void SessionSendItem(const ItemMsg& m) {
+    if (!s_active) return;
+    PktItem pk = EncodeItem(m);
+    Queue(s_localSlot != 0, &pk, sizeof(pk));
+}
+
+bool SessionPopItem(ItemMsg& out) {
+    std::lock_guard<std::mutex> l(s_gmx);
+    if (s_itemsIn.empty()) return false;
+    out = s_itemsIn.front();
+    s_itemsIn.erase(s_itemsIn.begin());
     return true;
 }
 
