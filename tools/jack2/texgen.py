@@ -140,11 +140,14 @@ def finger_creases(pos, nrm, tips, up):
         rel = pos - Tp
         s = rel @ D
         lat = np.linalg.norm(rel - np.outer(s, D), axis=1)
-        on = (lat < 0.012) & (s < 0.0) & (s > -0.075)
+        on = (lat < 0.012) & (s < 0.0) & (s > -0.100)
         if not np.any(on):
             continue
         dors = T.sstep(-0.1, 0.4, nrm @ Nn)
         joints = (-0.025, -0.052) if not t.get("thumb") else (-0.030,)
+        if not t.get("thumb"):                   # loose wrinkles over the big knuckle (back only)
+            kw = np.exp(-0.5 * ((s + 0.086) / 0.005) ** 2) * T.sstep(0.009, 0.005, lat)
+            h -= on * dors * 0.18 * kw * (0.5 + 0.5 * np.cos(2 * math.pi * s / 0.0024)) ** 3
         for j in joints:
             for k in (-1, 0, 1):
                 h -= on * dors * 0.35 * np.exp(-0.5 * ((s - j - k * 0.0013) / 0.00028) ** 2)
@@ -171,17 +174,28 @@ def skin(pos, nrm, ao, cav, reg, paint, lm, arms, tips=(), thk=None):
     # 1. large mottling (2-6 cm) and fine variation, value and a little hue
     m1 = T.fbm3(pos, 0.04, 3, seed=1) - 0.5
     m2 = T.fbm3(pos, 0.008, 3, seed=2) - 0.5
-    col *= (1.0 + 0.07 * m1 + 0.04 * m2)[:, None]
-    col = mixc(col, SKIN["ruddy"], np.clip(0.10 * (T.fbm3(pos, 0.025, 3, seed=3) - 0.45), 0, 1))
+    m3 = T.fbm3(pos, 0.0025, 2, seed=5) - 0.5
+    col *= (1.0 + 0.12 * m1 + 0.12 * m2 + 0.08 * m3)[:, None]
+    blot = T.fbm3(pos, 0.018, 4, seed=3)
+    col = mixc(col, SKIN["ruddy"], np.clip((blot - 0.42) * 1.1, 0, 0.34))
+    pale = T.fbm3(pos, 0.03, 3, seed=4)
+    col = mixc(col, (222, 184, 160), np.clip((pale - 0.58) * 1.2, 0, 0.18))
 
     # 2. zones of the face (head only)
     fh = head & (z > eye[2] + 0.018)
     col[fh] = mixc(col[fh], SKIN["forehead"], 0.45 * front[fh])
-    ruddy = (T.ellipsoid_mask(pos, nose + [0, 0.004, 0], (0.012, 0.014, 0.016), 0.8) * 0.55
-             + T.ellipsoid_mask(pos, (0.040, -0.060, 1.716), (0.020, 0.025, 0.018), 1.0) * 0.38
-             + T.ellipsoid_mask(pos, (-0.040, -0.060, 1.716), (0.020, 0.025, 0.018), 1.0) * 0.42)
-    ruddy = np.where(head, ruddy, 0) + np.where(reg == R["ear"], 0.40, 0)
-    col = mixc(col, SKIN["ruddy"], np.clip(ruddy, 0, 0.6))
+    ruddy = (T.ellipsoid_mask(pos, nose + [0, 0.004, 0], (0.012, 0.014, 0.016), 0.8) * 0.70
+             + T.ellipsoid_mask(pos, (0.040, -0.060, 1.716), (0.020, 0.025, 0.018), 1.0) * 0.52
+             + T.ellipsoid_mask(pos, (-0.040, -0.060, 1.716), (0.020, 0.025, 0.018), 1.0) * 0.56)
+    ruddy = np.where(head, ruddy * (0.75 + 0.5 * blot), 0) + np.where(reg == R["ear"], 0.50, 0)
+    col = mixc(col, SKIN["ruddy"], np.clip(ruddy, 0, 0.7))
+    # fine broken veins on the nose wings and cheeks: thin wandering red lines (ridges of a noise)
+    vz = np.where(head, np.clip(ruddy, 0, 1) * front, 0)
+    if np.any(vz > 0.05):
+        sel = vz > 0.05
+        rdg = 1 - np.abs(2 * T.fbm3(pos[sel], 0.006, 3, seed=61) - 1)
+        veins = T.sstep(0.955, 0.99, rdg) * T.sstep(0.55, 0.7, T.fbm3(pos[sel], 0.012, 2, seed=62))
+        col[sel] = mixc(col[sel], (170, 70, 72), veins * vz[sel] * 0.30)
     sock = (T.ellipsoid_mask(pos, (eye[0], eye[1] + 0.004, eye[2] - 0.002), (0.017, 0.02, 0.010), 0.6)
             + T.ellipsoid_mask(pos, (-eye[0], eye[1] + 0.004, eye[2] - 0.002), (0.017, 0.02, 0.010), 0.6))
     col = mixc(col, SKIN["socket"], np.where(head, np.clip(sock, 0, 1) * 0.13, 0))
@@ -205,6 +219,24 @@ def skin(pos, nrm, ao, cav, reg, paint, lm, arms, tips=(), thk=None):
     # neck: yellower, less red
     neck = np.where(head, T.sstep(chin[2] - 0.005, chin[2] - 0.035, z), 0)
     col = mixc(col, SKIN["forehead"], neck * 0.25)
+    # freckles and small sun spots: where the sun hits (face front, nose, ears, backs of the hands)
+    sun = np.where(head, 0.35 + 0.65 * front, 0) * (1 - lip)
+    sun = sun * (1 - np.where(head, neck * 0.6, 0))
+    sun = np.where((reg == R["hand_back_L"]) | (reg == R["hand_back_R"]), 0.8, sun)
+    if np.any(sun > 0.05):
+        sel = sun > 0.05
+        fd, fr = T.cell_points3(pos[sel], 0.0032, seed=21)
+        sz = 0.00045 + 0.0006 * fr
+        spot = (1 - T.smooth01(fd / sz)) * (fr > 0.45) * (0.4 + 0.6 * T.fbm3(pos[sel], 0.02, 2, seed=22))
+        col[sel] = mixc(col[sel], (168, 112, 84), np.clip(spot * sun[sel] * 0.75, 0, 1))
+    # pores read as tiny darker dots, most on the nose and cheeks
+    pz = np.where(head, front * (0.35 + 0.65 * np.clip(ruddy * 1.5, 0, 1)) * (1 - lip), 0)
+    pores = np.zeros(N, np.float32)
+    if np.any(pz > 0.05):
+        sel = pz > 0.05
+        pd, pr = T.cell_points3(pos[sel], 0.0011, seed=31)
+        pores[sel] = (1 - T.smooth01(pd / 0.00034)) * (0.6 + 0.4 * pr) * pz[sel]
+        col[sel] *= (1 - 0.16 * pores[sel])[:, None]
 
     # 3. hands: palms lighter / yellower, backs a touch darker and ruddier, tips redder
     palm = (reg == R["hand_palm_L"]) | (reg == R["hand_palm_R"])
@@ -273,7 +305,32 @@ def skin(pos, nrm, ao, cav, reg, paint, lm, arms, tips=(), thk=None):
             height[sel] += 0.5 * finger_creases(pos[sel], nrm[sel], st, up)
     height += 0.18 * nail - 0.3 * groove
     fl = np.where(head, front * T.sstep(eye[2] + 0.03, eye[2] + 0.04, z) * T.sstep(1.835, 1.82, z), 0)
-    height -= fl * 0.03 * (np.exp(-0.5 * ((z - (eye[2] + 0.046)) / 0.0006) ** 2)
+    height -= np.where(head, 0.16 * pores, 0)
+    height += 0.035 * (T.fbm3(pos, 0.0016, 2, seed=91) - 0.5) * np.where(head | hand, 1.0, 0.3)
+    if True:
+        ey = eye
+        for sx in (1, -1):
+            e = np.array([sx * ey[0], ey[1], ey[2]], np.float32)
+            rel = pos - e
+            # crow's feet: 3 short lines fanning out from the outer eye corner
+            out = sx * rel[:, 0] - 0.020
+            ang = np.arctan2(rel[:, 2], np.maximum(out, 1e-4))
+            cf = T.sstep(0.0, 0.003, out) * T.sstep(0.012, 0.005, out) * (np.sign(x) == sx)
+            fan = np.cos(ang * 9.0 + 0.4) ** 8
+            height -= np.where(head, 0.08 * cf * fan * T.sstep(0.6, 0.2, np.abs(ang)), 0)
+            # under-eye line
+            ue = np.exp(-0.5 * ((rel[:, 2] + 0.012 + 0.08 * (sx * rel[:, 0]) ** 2 * 40) / 0.0007) ** 2) * \
+                T.sstep(0.016, 0.008, np.abs(rel[:, 0] + sx * 0.002)) * (np.sign(x) == sx) * front
+            height -= np.where(head, 0.12 * ue, 0)
+            # smile line (nasolabial): from the nose wing down to beside the mouth corner
+            a = np.array([sx * 0.017, nose[1] + 0.012, nose[2] - 0.004], np.float32)
+            b = np.array([sx * 0.032, -0.080, mouth_z - 0.006], np.float32)
+            ab = b - a
+            tt = np.clip(((pos - a) @ ab) / (ab @ ab), 0, 1)
+            dl = np.linalg.norm(pos - (a + tt[:, None] * ab), axis=1)
+            height -= np.where(head, 0.22 * np.exp(-0.5 * (dl / 0.0011) ** 2) * T.sstep(0.0, 0.15, tt)
+                               * T.sstep(1.0, 0.75, tt) * front, 0)
+    height -= fl * 0.08 * (np.exp(-0.5 * ((z - (eye[2] + 0.046)) / 0.0006) ** 2)
                            + np.exp(-0.5 * ((z - (eye[2] + 0.056)) / 0.0006) ** 2))
     transl = np.zeros(N, np.float32) if thk is None else np.clip((1 - thk) * 1.4 - 0.1, 0, 1)
     return (np.clip(col, 0, 1), np.clip(rough, 0.2, 0.9), np.clip(detail, 0, 1), tattoo,

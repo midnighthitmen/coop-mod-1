@@ -562,7 +562,7 @@ def main():
     dmul.operation = "MULTIPLY"
     dmul.inputs[1].default_value = 0.6
     nts.links.new(dm.outputs["Alpha"], dmul.inputs[0])
-    add_normal_stack(sm, nmaps["skin"], [(pores.outputs["Color"], dmul.outputs["Value"], 0.00008)])
+    add_normal_stack(sm, nmaps["skin"], [(pores.outputs["Color"], dmul.outputs["Value"], 0.00014)])
     ntc = cm.node_tree
     rm = region_masks(ntc, cloth_imgs["mask"])
     add_normal_stack(cm, nmaps["cloth"], [

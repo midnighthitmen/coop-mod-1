@@ -203,6 +203,10 @@ def arm_joints(side):
 
 
 HAND_K = P.STYLE["hand_scale"]
+# finger and thumb joint positions per side, filled by build_arm (the rig puts its finger bones on them):
+# HAND_JOINTS[side]["finger%d" % i] = [knuckle (MCP), PIP, DIP, tip], i = 0 little .. 3 index;
+# HAND_JOINTS[side]["thumb"] = [base (CMC), MCP, IP, tip]; plus the frame "d", "u", "w" of the hand
+HAND_JOINTS = {}
 
 
 def palm_uv(W, T):
@@ -263,6 +267,8 @@ def build_arm(bm, rings, side):
     bm.faces.new((knuck["t4"], knuck["sideF"], knuck["b4"]))
     bm.faces.new((knuck["b0"], knuck["sideB"], knuck["t0"]))
     # fingers: i = 0 little, 1 ring, 2 middle, 3 index (thumb side is +w)
+    hj = HAND_JOINTS.setdefault(side, {})
+    hj.update(d=d.copy(), u=u.copy(), w=w.copy())
     lens = [0.78, 0.95, 1.0, 0.92]
     widths = [0.0080, 0.0088, 0.0094, 0.0090]
     mid_len = 0.100 * hk * S / 1.78
@@ -276,6 +282,7 @@ def build_arm(bm, rings, side):
         bend = math.radians(12)
         lo2 = Loft(bm, q, base, *perp_frame(fd, up=u, fwd=w))
         c, dirn = base.copy(), fd.copy()
+        fj = [base.copy()]
         wd, ht = widths[i] * hk * 1.45, widths[i] * 0.9 * hk * 1.45
         for si, sl in enumerate(segs):
             fu, fw = perp_frame(dirn, up=u, fwd=w)
@@ -290,7 +297,9 @@ def build_arm(bm, rings, side):
                     lo2.points(p, fu, fw, [(ht * k * taper, -wd * k * taper), (ht * k * taper, wd * k * taper),
                                            (-ht * k * taper, wd * k * taper), (-ht * k * taper, -wd * k * taper)])
             c = c + dirn * (sl * flen)
+            fj.append(c.copy() if si < 2 else (c - dirn * (sl * flen * 0.07)).copy())
             dirn = (Matrix.Rotation(-bend * side, 3, w) @ dirn).normalized()
+        hj["finger%d" % i] = fj
         lo2.cap()
     # thumb: grows from the palm side near the wrist, between the first two palm rows on the thumb side
     r0, r1 = rows[0], rows[1]
@@ -306,6 +315,7 @@ def build_arm(bm, rings, side):
     td = (d * 0.80 + w * 0.42 - u * 0.36).normalized()
     lo3 = Loft(bm, q, base, *perp_frame(td, up=u, fwd=d))
     c, dirn = base.copy(), td
+    tj = [base.copy()]
     tl = [0.048, 0.034, 0.028]
     tw = [0.017, 0.0145, 0.0130]
     for si, sl in enumerate(tl):
@@ -315,7 +325,9 @@ def build_arm(bm, rings, side):
             r = tw[si] * hk * (0.6 if si == 2 and fr == 1.0 else 1.0)
             lo3.points(p, tu, tw_, [(r, -r), (r, r), (-r * 0.9, r), (-r * 0.9, -r)])
         c = c + dirn * sl * hk
+        tj.append(c.copy() if si < 2 else (c - dirn * sl * hk * 0.07).copy())
         dirn = (Matrix.Rotation(math.radians(10) * side, 3, d) @ dirn).normalized()
+    hj["thumb"] = tj
     lo3.cap()
     return {"shoulder": sh, "elbow": el, "wrist": wr}
 
