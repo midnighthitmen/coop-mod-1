@@ -17,7 +17,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageFilter
 
 STAGE = os.path.abspath(sys.argv[1])
 REFS = os.path.abspath(sys.argv[2]) if len(sys.argv) > 2 else os.path.join(STAGE, "..", "..", "jack_refs")
-JS = [f for f in ("stage5.json", "stage4.json", "stage3.json", "stage2.json", "stage1.json") if os.path.exists(os.path.join(STAGE, f))][0]
+JS = [f for f in ("stage6.json", "stage5.json", "stage4.json", "stage3.json", "stage2.json", "stage1.json") if os.path.exists(os.path.join(STAGE, f))][0]
 D = json.load(open(os.path.join(STAGE, JS)))
 CUR = D["subjects"]["current"].get("label", "CURRENT")
 CAM = D["camera"]
@@ -156,7 +156,7 @@ def main():
 
     # stage 4+: colour views beside the full-body reference, and the fold (stage 4) / hair (stage 5) close-ups
     if "col_front" in C["files"]:
-        pre = "hair_" if any(k.startswith("hair_") for k in C["files"]) else "fold_"
+        pre = next((p for p in ("tex_", "hair_") if any(k.startswith(p) for k in C["files"])), "fold_")
         cols = [label(load(C["files"]["col_" + v]), "%s  colour %s" % (CUR, v), (150, 190, 255))
                 for v in ("front", "q34", "side", "back")]
         refs = [("located_via_wiki/Jack_1.jpg", "reference (BaS model render)")]
@@ -164,6 +164,10 @@ def main():
             refs = [("located_via_wiki/Jack_2.jpg", "reference: BaS head"),
                     ("located_via_wiki/Jack_Ryan_Portrait.png", "reference: BS1 ID photo"),
                     ("located_via_wiki/Jackrescue.PNG", "reference: back of head")]
+        if pre == "tex_":
+            refs = [("located_via_wiki/Jack_1.jpg", "reference: BaS model"),
+                    ("located_via_wiki/Jack_Hands.jpg", "reference: BS1 arms"),
+                    ("located_via_wiki/Jack_2.jpg", "reference: BaS head")]
         for rp, rl in refs:
             fp = os.path.join(REFS, rp)
             if os.path.exists(fp):
@@ -181,7 +185,7 @@ def main():
         for i, k in enumerate(folds):
             im = load(C["files"][k]).resize((TS, TS))
             page.paste(label(im, k[len(pre):].replace("_", " ")), ((i % per_row) * TS, RY + (i // per_row) * TS))
-        out = next_name("hair" if pre == "hair_" else "folds")
+        out = next_name({"tex_": "tex", "hair_": "hair"}.get(pre, "folds"))
         page.save(out)
         print("folds:", out)
 

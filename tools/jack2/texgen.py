@@ -1,0 +1,385 @@
+"""Jack v2 textures from rules (stage 6b): skin and cloth colour, roughness and height, computed per texel in numpy
+from the baked authoring maps (world position, world normal, AO, cavity, region id, hair paint, shoe two-tone).
+
+Everything is decided in 3D (landmark distances, garment coordinates, 3D noise), so it is continuous across UV
+seams and does not depend on how islands are rotated (03_texturing_shading.md 3.9 and 4). All colours linear.
+Nothing here is copied from any official texture: values come from the handbook ranges and the reference notes
+(jack_reference.md), the patterns (Aran cables, chain links, brogue holes) are our own designs.
+"""
+import math
+
+import numpy as np
+
+import texlib as T
+
+R = {"head": 1, "ear": 2, "body_hidden": 3, "hand_back_L": 4, "hand_palm_L": 5, "hand_back_R": 6, "hand_palm_R": 7,
+     "sw_front": 10, "sw_back": 11, "sleeve_L": 12, "sleeve_R": 13, "collar": 14, "hem": 15, "cuff_L": 16,
+     "cuff_R": 17, "trousers_L": 20, "trousers_R": 21, "shoe_L": 30, "shoe_R": 31, "shoe_bottom": 32, "sole": 33,
+     "lace": 34}
+
+SKIN = {
+    "base": (206, 156, 130),          # sRGB, light warm skin (handbook 3.2: 195-215, 145-165, 120-140)
+    "forehead": (210, 166, 134),      # upper third: a touch yellower
+    "ruddy": (196, 116, 100),         # middle third: blood
+    "beard": (106, 116, 122),         # clean-shaven dark beard shadow, cool grey-green-blue
+    "socket": (150, 110, 116),        # thin skin over veins under / around the eyes
+    "lips": (176, 104, 98),           # desaturated rose
+    "palm": (214, 168, 140),
+    "ink": (40, 74, 68),              # aged blue-green / teal India ink
+    "hair": (0.030, 0.017, 0.010),    # linear, = hair.HAIR colour
+}
+
+
+def lerp(a, b, t):
+    """a + (b - a) t; a per-texel weight t (N,) blends colours (3,) or (N, 3) per texel"""
+    a = np.asarray(a, np.float32)
+    b = np.asarray(b, np.float32)
+    t = np.asarray(t, np.float32)
+    if t.ndim >= 1 and (a.shape[-1:] == (3,) or b.shape[-1:] == (3,)) and t.shape[-1:] != (3,):
+        t = t[..., None]
+    return a + (b - a) * t
+
+
+def mixc(col, rgb, t):
+    return lerp(col, np.broadcast_to(T.rgb8(*rgb), col.shape), t)
+
+
+# ------------------------------------------------------------------------------------------- skin
+def part_line(pos, part_x=0.031):
+    """the same part line as hair.part_fields (skin shows through along it)"""
+    x, y, z = pos[:, 0], pos[:, 1], pos[:, 2]
+    d = x - part_x - 0.0006 * np.sin(y * 170.0) - 0.0003 * np.sin(y * 410.0 + 1.3)
+    w = T.sstep(0.042, 0.018, y) * T.sstep(1.80, 1.815, z)
+    return np.exp(-0.5 * (d / 0.0009) ** 2) * w
+
+
+def chain_tattoo(pos, wrist, d, up, centre_back=0.028, seed=3):
+    """ink density 0..1 of our chain band around the wrist (axis d through `wrist`, band centred `centre_back`
+    metres up the forearm). Design: alternating face-on links (rounded-rectangle outline, 13 x 7.5 mm, 1.9 mm
+    line) and edge-on links (a 13 x 2.4 mm bar), overlapping 3 mm so they interlock, with a little sag and
+    per-link wobble so it is hand-done rather than machine-perfect."""
+    w = np.cross(d, up)
+    c = wrist - d * centre_back
+    rel = pos - c
+    s = rel @ d                                            # along the arm (+ toward the hand)
+    th = np.arctan2(rel @ w, rel @ up)                     # around the arm, 0 on the back of the wrist
+    r = np.linalg.norm(rel - s[:, None] * d, axis=1)
+    r_mean = float(np.median(r[np.abs(s) < 0.01])) if np.any(np.abs(s) < 0.01) else 0.028
+    pitch = 0.0115                                          # link length 14 mm minus 2.5 mm overlap
+    n = max(8, int(round(2 * math.pi * r_mean / pitch)) // 2 * 2)
+    a = (th / (2 * math.pi) + 0.5) * n                      # 0..n around
+    rng = np.random.default_rng(seed)
+    jit = rng.normal(0, 0.0006, n + 1)
+    tilt = rng.normal(0, 0.06, n + 1)
+    s = s + 0.0012 * np.sin(th + 0.7) + 0.0006 * np.sin(2 * th + 2.1)   # slight spiral / sag
+    ink = np.zeros(len(pos), np.float32)
+    for k in range(n):                                       # each link evaluated in its own frame
+        x = (((a - (k + 0.5)) + n / 2) % n - n / 2) * (2 * math.pi * r_mean / n)    # arc metres from link centre
+        y = s - jit[k] + tilt[k] * x
+        near = np.abs(x) < 0.009
+        if not np.any(near):
+            continue
+        hl = 0.0070
+        if k % 2 == 0:                                       # face-on: rounded-rectangle outline
+            hw = 0.0040
+            qx = np.maximum(np.abs(x) - (hl - hw), 0)
+            dd = np.sqrt(qx * qx + y * y) - hw
+            m = 0.0011 - np.abs(dd + 0.0011)                # 2.2 mm line just inside the outline
+        else:                                                # edge-on: a bar
+            hw = 0.0015
+            qx = np.maximum(np.abs(x) - (hl - hw), 0)
+            m = -(np.sqrt(qx * qx + y * y) - hw)
+        v = T.smooth01(m / 0.0006 + 0.5)                     # soft ink edge ~0.6 mm
+        ink = np.maximum(ink, np.where(near, v, 0))
+    # ink is not perfectly even: faded patches and a fine grain
+    fade = 0.80 + 0.20 * T.fbm3(pos, 0.006, 3, seed=seed + 11)
+    return np.clip(ink * fade, 0, 1)
+
+
+def skin(pos, nrm, ao, cav, reg, paint, lm, arms):
+    """returns colour (N,3) linear, roughness (N,), detail mask (N,)"""
+    N = len(pos)
+    col = np.broadcast_to(T.rgb8(*SKIN["base"]), (N, 3)).copy()
+    rough = np.full(N, 0.52, np.float32)
+    head = (reg == R["head"]) | (reg == R["ear"])
+    hand = (reg >= 4) & (reg <= 7)
+    x, y, z = pos[:, 0], pos[:, 1], pos[:, 2]
+    ax = np.abs(x)
+    eye = np.array(lm["eye_L"], np.float32)
+    mouth_z = lm["mouth_L"][2]
+    chin = np.array(lm["chin"], np.float32)
+    nose = np.array(lm["nose_tip"], np.float32)
+    front = T.sstep(-0.1, 0.5, -nrm[:, 1])                  # faces forward
+
+    # 1. large mottling (2-6 cm) and fine variation, value and a little hue
+    m1 = T.fbm3(pos, 0.04, 3, seed=1) - 0.5
+    m2 = T.fbm3(pos, 0.008, 3, seed=2) - 0.5
+    col *= (1.0 + 0.07 * m1 + 0.04 * m2)[:, None]
+    col = mixc(col, SKIN["ruddy"], np.clip(0.10 * (T.fbm3(pos, 0.025, 3, seed=3) - 0.45), 0, 1))
+
+    # 2. zones of the face (head only)
+    fh = head & (z > eye[2] + 0.018)
+    col[fh] = mixc(col[fh], SKIN["forehead"], 0.45 * front[fh])
+    ruddy = (T.ellipsoid_mask(pos, nose + [0, 0.004, 0], (0.012, 0.014, 0.016), 0.8) * 0.55
+             + T.ellipsoid_mask(pos, (0.040, -0.060, 1.716), (0.020, 0.025, 0.018), 1.0) * 0.38
+             + T.ellipsoid_mask(pos, (-0.040, -0.060, 1.716), (0.020, 0.025, 0.018), 1.0) * 0.42)
+    ruddy = np.where(head, ruddy, 0) + np.where(reg == R["ear"], 0.40, 0)
+    col = mixc(col, SKIN["ruddy"], np.clip(ruddy, 0, 0.6))
+    sock = (T.ellipsoid_mask(pos, (eye[0], eye[1] + 0.004, eye[2] - 0.002), (0.017, 0.02, 0.010), 0.6)
+            + T.ellipsoid_mask(pos, (-eye[0], eye[1] + 0.004, eye[2] - 0.002), (0.017, 0.02, 0.010), 0.6))
+    col = mixc(col, SKIN["socket"], np.where(head, np.clip(sock, 0, 1) * 0.13, 0))
+    # beard shadow: below a line from the sideburn bottom along the cheek to above the upper lip, front of the
+    # ears, down the neck to the Adam's apple
+    zl = np.interp(ax, [0.0, 0.020, 0.030, 0.050, 0.068], [mouth_z + 0.013, mouth_z + 0.012, mouth_z + 0.010,
+                                                           1.712, 1.728])
+    beard = T.sstep(zl + 0.006, zl - 0.010, z) * T.sstep(0.03, 0.005, y) * T.sstep(1.585, 1.62, z)
+    beard *= np.where(head, 1.0, 0.0)
+    lip = T.ellipsoid_mask(pos, (0.0, -0.088, mouth_z - 0.0005), (0.026, 0.02, 0.0085), 0.35) * front
+    beard *= (1 - lip)
+    if np.any(beard > 0.01):
+        sel = beard > 0.01
+        fd, fr = T.cell_points3(pos[sel], 0.0007, seed=5)
+        dots = (1 - T.smooth01(fd / 0.00028)) * (fr > 0.25)
+        b = beard[sel]
+        col[sel] = mixc(col[sel], SKIN["beard"], b * (0.17 + 0.12 * dots))
+        col[sel] *= (1 - 0.06 * b)[:, None]
+    # lips
+    col = mixc(col, SKIN["lips"], np.where(head, lip * 0.62, 0))
+    # neck: yellower, less red
+    neck = np.where(head, T.sstep(chin[2] - 0.005, chin[2] - 0.035, z), 0)
+    col = mixc(col, SKIN["forehead"], neck * 0.25)
+
+    # 3. hands: palms lighter / yellower, backs a touch darker and ruddier, tips redder
+    palm = (reg == R["hand_palm_L"]) | (reg == R["hand_palm_R"])
+    back = (reg == R["hand_back_L"]) | (reg == R["hand_back_R"])
+    col[palm] = mixc(col[palm], SKIN["palm"], 0.40)
+    col[back] *= 0.97
+    tattoo = np.zeros(N, np.float32)
+    for side, (wrist, d, up) in arms.items():
+        sel = hand & (np.sign(x) == side)
+        if not np.any(sel):
+            continue
+        t = (pos[sel] - wrist) @ d
+        tips = T.sstep(0.13, 0.19, t)                         # fingertips (and the curl of the fingers)
+        knuckle = T.sstep(0.075, 0.09, t) * T.sstep(0.11, 0.095, t) * back[sel]
+        col[sel] = mixc(col[sel], SKIN["ruddy"], 0.22 * tips + 0.25 * knuckle)
+        tattoo[sel] = chain_tattoo(pos[sel], wrist, d, up)
+    col = mixc(col, SKIN["ink"], tattoo * 0.9)
+
+    # 4. scalp and brows from the hair paint (skin shows along the part line)
+    p = np.clip(paint * 1.4, 0, 1) * (1 - np.where(head, part_line(pos), 0))
+    col = lerp(col, np.broadcast_to(np.array(SKIN["hair"], np.float32), col.shape), p * 0.94)
+
+    # 5. cavity and AO tint (small amounts: the shader does the rest)
+    col *= lerp(np.ones(3, np.float32), np.array([0.86, 0.72, 0.68], np.float32), (1 - cav) * 0.55)
+    col *= lerp(np.ones(3, np.float32), np.array([0.85, 0.55, 0.50], np.float32), (1 - ao) * 0.25)
+
+    # roughness by zone
+    tz = np.where(head, np.clip(T.ellipsoid_mask(pos, nose, (0.016, 0.03, 0.03), 0.6)
+                                + T.sstep(eye[2] + 0.015, eye[2] + 0.03, z) * front, 0, 1), 0)
+    rough -= 0.10 * tz                                       # oily T-zone
+    rough += np.where(head, 0.05 * T.ellipsoid_mask(pos, (0.04, -0.06, 1.716), (0.02, 0.025, 0.02), 1.0)
+                      + 0.05 * T.ellipsoid_mask(pos, (-0.04, -0.06, 1.716), (0.02, 0.025, 0.02), 1.0), 0)
+    rough = np.where(head, rough - 0.12 * lip, rough)
+    rough += 0.08 * neck
+    rough = np.where(back, 0.60, rough)
+    rough = np.where(palm, 0.48, rough)
+    rough = np.where(reg == R["ear"], 0.53, rough)
+    rough = lerp(rough, 0.64, np.clip(paint, 0, 1) * 0.8)    # scalp / brows (dry hair)
+    rough += 0.08 * (1 - cav) + 0.04 * (T.fbm3(pos, 0.02, 2, seed=9) - 0.5) * 2
+    detail = np.where(head, 0.6 + 0.4 * np.clip(ruddy + tz, 0, 1) - 0.4 * lip, np.where(hand, 0.7, 0.3))
+    return np.clip(col, 0, 1), np.clip(rough, 0.2, 0.9), np.clip(detail, 0, 1), tattoo
+
+
+# ------------------------------------------------------------------------------------------- knit
+def _rope(u, v, W, P, cross=1.0):
+    """two-strand rope cable, height 0..1; u across (0 = centre), v along; cross = +1 / -1 crossing direction"""
+    ph = 2 * math.pi * v / P
+    s1 = 0.25 * W * np.sin(ph)
+    rw = 0.27 * W
+    h1 = np.sqrt(np.clip(1 - ((u - s1) / rw) ** 2, 0, 1))
+    h2 = np.sqrt(np.clip(1 - ((u + s1) / rw) ** 2, 0, 1))
+    over = np.tanh(4 * cross * np.cos(ph))                   # which strand is on top at the crossing
+    h = np.maximum(h1 * (0.78 + 0.22 * over), h2 * (0.78 - 0.22 * over))
+    return h * (np.abs(u) < 0.5 * W)
+
+
+def _plait(u, v, W, P):
+    """three-strand braid: strands 120 deg apart; left crossings go one way, right crossings the other"""
+    h = np.zeros_like(u)
+    rw = 0.2 * W
+    for k in range(3):
+        ph = 2 * math.pi * (v / P + k / 3.0)
+        sk = 0.33 * W * np.sin(ph)
+        slope = np.cos(ph)
+        over = np.tanh(4 * slope * np.tanh(u / 0.006))      # smooth at the centre: no seam line
+        hk = np.sqrt(np.clip(1 - ((u - sk) / rw) ** 2, 0, 1)) * (0.8 + 0.2 * over)
+        h = np.maximum(h, hk)
+    return h * (np.abs(u) < 0.5 * W)
+
+
+def _moss(u, v, cell=0.0036):
+    iu, iv = np.floor(u / cell), np.floor(v / cell)
+    a = iu + iv
+    rnd = T._hash3(iu.astype(np.int64), iv.astype(np.int64), np.zeros_like(iu, np.int64), 61)
+    fu = (u / cell) % 1 - 0.5 + (rnd - 0.5) * 0.25
+    fv = (v / cell) % 1 - 0.5
+    bump = np.clip(1 - (fu * fu + fv * fv * 1.6) * 4.0, 0, 1)
+    return 0.22 + (0.05 + 0.05 * rnd) * bump * (a % 2 == 0) + 0.02 * bump
+
+
+def _purl(u, v):
+    return 0.18 + 0.06 * (0.5 + 0.5 * np.cos(2 * math.pi * v / 0.0036))
+
+
+def _twist(u, v, uc, wd=0.0042):
+    q = (u - uc) / (0.5 * wd)
+    ridge = np.sqrt(np.clip(1 - q * q, 0, 1))
+    return 0.62 * ridge * (0.85 + 0.15 * np.cos(2 * math.pi * (v / 0.006 + 0.5 * q)))
+
+
+def _stock(u, v):
+    """stockinette V texture on cable strands: tiny, mostly for the normal map"""
+    return 0.06 * np.abs(np.sin(math.pi * u / 0.0042)) * (0.5 + 0.5 * np.cos(2 * math.pi * v / 0.0034))
+
+
+def aran_torso(u, v):
+    """front / back panel layout across u (0 = centre), symmetric:
+    braid (9 cm) | twist | rope (3.4 cm) | twist | moss column | twist | rope | twist | moss to the sides"""
+    au = np.abs(u)
+    h = _moss(u, v)
+    h = np.where((au < 0.092) | ((au > 0.116) & (au < 0.164)), _purl(u, v), h)
+    h = np.maximum(h, _plait(u, v, 0.084, 0.060))
+    sgn = np.sign(u + 1e-9)
+    for uc, cr in ((0.067, 1.0), (0.140, -1.0)):
+        h = np.maximum(h, _rope(au - uc, v, 0.034, 0.042, cr * sgn))
+    for uc in (0.046, 0.088, 0.120, 0.162):
+        h = np.maximum(h, _twist(au, v, uc))
+    return h
+
+
+def aran_sleeve(u, v):
+    au = np.abs(u)
+    h = _moss(u, v)
+    h = np.where(au < 0.042, _purl(u, v), h)
+    h = np.maximum(h, _rope(u, v, 0.034, 0.042, 1.0))
+    for uc in (0.022, 0.034):
+        h = np.maximum(h, _twist(au, v, uc))
+    return h
+
+
+def rib(u, v, period=0.0095):
+    k = 0.5 + 0.5 * np.cos(2 * math.pi * u / period)
+    return 0.15 + 0.75 * k ** 1.6 + _stock(u, v) * k
+
+
+def cloth(pos, nrm, ao, cav, reg, dark, arms, joints):
+    """returns colour, roughness, height (0..1 for the bump / normal), sheen weight"""
+    N = len(pos)
+    col = np.zeros((N, 3), np.float32)
+    rough = np.full(N, 0.8, np.float32)
+    height = np.full(N, 0.3, np.float32)
+    sheen = np.zeros(N, np.float32)
+    x, y, z = pos[:, 0], pos[:, 1], pos[:, 2]
+
+    # ---- sweater body and sleeves
+    wool = np.array((0.62, 0.55, 0.40), np.float32)
+    tor = (reg == R["sw_front"]) | (reg == R["sw_back"])
+    if np.any(tor):
+        frontside = reg[tor] == R["sw_front"]
+        phi = np.where(frontside, np.arctan2(x[tor], -y[tor]), np.arctan2(x[tor], y[tor]))
+        height[tor] = aran_torso(phi * 0.165, z[tor])
+    for side in (1, -1):
+        sel = reg == (R["sleeve_L"] if side > 0 else R["sleeve_R"])
+        if not np.any(sel):
+            continue
+        sh = np.array(joints["shoulder"], np.float32) * [side, 1, 1]
+        wr, d, up = arms[side]
+        w = np.cross(d, up)
+        rel = pos[sel] - sh
+        t = rel @ d
+        th = np.arctan2(rel @ w, rel @ up)
+        height[sel] = aran_sleeve(th * 0.052, t)
+    knit = tor | (reg == R["sleeve_L"]) | (reg == R["sleeve_R"])
+    # ---- bands: 2 x 2 rib running along the body / arm
+    for name in ("collar", "hem"):
+        sel = reg == R[name]
+        if np.any(sel):
+            phi = np.arctan2(x[sel], -y[sel])
+            r = 0.075 if name == "collar" else 0.165
+            height[sel] = rib(phi * r, z[sel])
+    for side in (1, -1):
+        sel = reg == (R["cuff_L"] if side > 0 else R["cuff_R"])
+        if np.any(sel):
+            wr, d, up = arms[side]
+            w = np.cross(d, up)
+            rel = pos[sel] - wr
+            th = np.arctan2(rel @ w, rel @ up)
+            height[sel] = rib(th * 0.045, rel @ d)
+    bands = (reg >= 14) & (reg <= 17)
+    allwool = knit | bands
+    if np.any(allwool):
+        p = pos[allwool]
+        heather = 1.0 + 0.07 * (T.fbm3(p, 0.0025, 2, seed=21) - 0.5) * 2 + 0.03 * (T.fbm3(p, 0.03, 2, seed=22) - 0.5)
+        h = height[allwool]
+        c = wool * heather[:, None] * (0.74 + 0.30 * h)[:, None]
+        c = np.where(bands[allwool][:, None], c * 0.95, c)
+        # grime by cause: cuffs (hands), hem band (hands), underarm; light everywhere in the recesses
+        g = 0.10 * np.isin(reg[allwool], [R["cuff_L"], R["cuff_R"]]) + 0.04 * (reg[allwool] == R["hem"])
+        g = g * (0.6 + 0.8 * T.fbm3(p, 0.02, 2, seed=23))
+        c *= (1 - g)[:, None]
+        c *= lerp(np.ones(3, np.float32), np.array([0.80, 0.74, 0.66], np.float32), (1 - ao[allwool]) * 0.6)
+        col[allwool] = c
+        rough[allwool] = 0.88 + 0.06 * (1 - h)
+        sheen[allwool] = 0.6
+    # ---- trousers: charcoal wool, heathered; damp / dust at the hems; seat and knees a little shinier
+    tr = (reg == R["trousers_L"]) | (reg == R["trousers_R"])
+    if np.any(tr):
+        p = pos[tr]
+        base = np.array((0.043, 0.046, 0.045), np.float32)
+        heather = 1.0 + 0.10 * (T.fbm3(p, 0.002, 2, seed=31) - 0.5) * 2 + 0.06 * (T.fbm3(p, 0.05, 2, seed=32) - 0.5)
+        c = base * heather[:, None]
+        hemd = T.sstep(0.16, 0.05, p[:, 2]) * (0.6 + 0.8 * T.fbm3(p, 0.03, 2, seed=33))
+        c = lerp(c, np.array((0.060, 0.055, 0.048), np.float32), np.clip(hemd, 0, 1) * 0.5)
+        c *= lerp(np.ones(3, np.float32), np.array([0.7, 0.7, 0.7], np.float32), (1 - ao[tr]) * 0.6)
+        col[tr] = c
+        knee = np.zeros(len(p), np.float32)
+        for side in (1, -1):
+            kn = np.array(joints["knee"], np.float32) * [side, 1, 1] + [0, -0.06, 0]
+            knee = np.maximum(knee, T.sphere_mask(p, kn, 0.03, 0.05))
+        seat = T.ellipsoid_mask(p, (0, 0.12, 0.88), (0.15, 0.06, 0.08), 0.8)
+        rough[tr] = 0.76 - 0.12 * np.maximum(knee, seat) - 0.04 * T.fbm3(p, 0.01, 2, seed=34)
+        sheen[tr] = 0.25
+        twill = 0.5 + 0.5 * np.sin(2 * math.pi * (p[:, 2] + 0.35 * (p[:, 0] + p[:, 1])) / 0.0016)
+        height[tr] = 0.5 + 0.05 * twill
+    # ---- shoes: two-tone calf (dark wingtip cap / wings / heel counter / lace facing; pale vamp / quarters)
+    sh = (reg == R["shoe_L"]) | (reg == R["shoe_R"]) | (reg == R["shoe_bottom"])
+    if np.any(sh):
+        p = pos[sh]
+        dk = dark[sh]
+        t = T.sstep(-0.0004, 0.0004, dk)
+        pale = np.array((0.60, 0.58, 0.54), np.float32)
+        blk = np.array((0.018, 0.016, 0.015), np.float32)
+        c = lerp(pale, blk, t)
+        # brogue holes along the edges of the dark pieces (dark side, 1.2-3 mm in from the edge)
+        band = T.sstep(0.0007, 0.0012, dk) * T.sstep(0.0036, 0.0029, dk)
+        hd, _ = T.cell_points3(p, 0.0027, seed=41, jitter=0.2)
+        hole = (1 - T.smooth01((hd - 0.00055) / 0.00018)) * band
+        c = lerp(c, np.array((0.006, 0.005, 0.005), np.float32), hole)
+        # wear: toe cap scuffs (lighter, rougher), welt dust, a little grain
+        toe = T.sstep(-0.18, -0.24, p[:, 1]) * T.sstep(0.03, 0.01, p[:, 2] - 0.02)
+        scuff = toe * np.clip(T.fbm3(p, 0.004, 3, seed=42) * 2.5 - 1.5, 0, 1)
+        c = lerp(c, np.array((0.06, 0.057, 0.054), np.float32), scuff * 0.35)
+        welt = T.sstep(0.028, 0.012, p[:, 2])
+        c = lerp(c, np.array((0.07, 0.06, 0.05), np.float32), welt * 0.25 * (1 - t))
+        c *= (1 - 0.35 * (1 - ao[sh]))[:, None]
+        col[sh] = c
+        rough[sh] = lerp(np.float32(0.38), np.float32(0.30), t) + 0.35 * scuff + 0.2 * hole + 0.06 * welt
+        height[sh] = 0.5 - 0.4 * hole
+    for name, c0, r0 in (("sole", (0.035, 0.022, 0.014), 0.62), ("lace", (0.045, 0.040, 0.036), 0.6)):
+        sel = reg == R[name]
+        if np.any(sel):
+            col[sel] = np.array(c0, np.float32) * (0.9 + 0.2 * T.fbm3(pos[sel], 0.004, 2, seed=51))[:, None]
+            rough[sel] = r0
+            height[sel] = 0.5
+    return np.clip(col, 0, 1), np.clip(rough, 0.15, 1.0), np.clip(height, 0, 1), sheen
