@@ -17,7 +17,9 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageFilter
 
 STAGE = os.path.abspath(sys.argv[1])
 REFS = os.path.abspath(sys.argv[2]) if len(sys.argv) > 2 else os.path.join(STAGE, "..", "..", "jack_refs")
-D = json.load(open(os.path.join(STAGE, "stage1.json")))
+JS = [f for f in ("stage2.json", "stage1.json") if os.path.exists(os.path.join(STAGE, f))][0]
+D = json.load(open(os.path.join(STAGE, JS)))
+CUR = D["subjects"]["current"].get("label", "CURRENT")
 CAM = D["camera"]
 RX, RY = CAM["res"]
 PPM = RY / CAM["ortho_scale"]          # pixels per metre (ortho scale spans the larger side = height)
@@ -104,7 +106,7 @@ def main():
     row = []
     for v in views:
         row.append(label(guides(load(T["files"]["clay_" + v])), "TARGET  %s" % v, (255, 220, 120)))
-        row.append(label(guides(load(C["files"]["clay_" + v])), "CURRENT  %s" % v, (150, 190, 255)))
+        row.append(label(guides(load(C["files"]["clay_" + v])), "%s  %s" % (CUR, v), (150, 190, 255)))
     tiles.append(row)
     # row 2: silhouette overlays per view, then greyscale/flip/squint of the current front
     row, ious = [], {}
@@ -113,9 +115,9 @@ def main():
         ious[v] = iou(ma, mb)
         row.append(label(guides(overlay(ma, mb), (200, 150, 0)), "%s shape match %.0f %%" % (v, ious[v] * 100), (255, 255, 255)))
     cf = load(C["files"]["clay_front"])
-    row.append(label(ImageOps.grayscale(cf).convert("RGB"), "current: greyscale"))
-    row.append(label(ImageOps.mirror(cf), "current: flipped"))
-    row.append(label(cf.filter(ImageFilter.GaussianBlur(10)), "current: squint"))
+    row.append(label(ImageOps.grayscale(cf).convert("RGB"), CUR.lower() + ": greyscale"))
+    row.append(label(ImageOps.mirror(cf), CUR.lower() + ": flipped"))
+    row.append(label(cf.filter(ImageFilter.GaussianBlur(10)), CUR.lower() + ": squint"))
     tf = load(T["files"]["clay_front"])
     row.append(label(tf.filter(ImageFilter.GaussianBlur(10)), "target: squint"))
     tiles.append(row)
@@ -127,11 +129,12 @@ def main():
     # measurement table
     d = ImageDraw.Draw(sheet)
     y0 = RY * 2 + 20
-    d.text((20, y0), "Measurements (metres; both figures scaled to Jack's 1.88 m).  red = target only, blue = current only, grey = both",
+    d.text((20, y0), "Measurements (metres; both at Jack's 1.88 m).  Shapes: red = target only, blue = %s only, grey = both" % CUR.lower(),
            fill=(230, 230, 230), font=F_L)
     tchk = {c["name"]: c for c in T["checks"]}
     cchk = {c["name"]: c for c in C["checks"]}
-    names = [c["name"] for c in T["checks"]]
+    names = [c["name"] for c in T["checks"]] + [c["name"] for c in C["checks"] if c["name"] not in tchk]
+    tchk.update({c["name"]: c for c in C["checks"] if c["name"] not in tchk})
     cols = 3
     per = (len(names) + cols - 1) // cols
     for i, n in enumerate(names):

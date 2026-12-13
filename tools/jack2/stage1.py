@@ -228,10 +228,10 @@ def measure(objs, j):
         if xmax is not None:
             sel &= np.abs(a[:, 0]) <= xmax
         return a[sel]
-    acz = H["acromion"]
-    b = band(acz - 0.07, acz - 0.03, 0.34)          # deltoid band (arms start further out in the A-pose)
+    # (shoulder width over the deltoids can't be measured in the arms-out A-pose; chest breadth instead)
+    b = band(H["nipple"] - 0.01, H["nipple"] + 0.01, 0.30)
     if len(b):
-        out["l_bideltoid"] = float(b[:, 0].max() - b[:, 0].min())
+        out["l_chest_breadth"] = float(b[:, 0].max() - b[:, 0].min())
     b = band(H["trochanter"] - 0.01, H["trochanter"] + 0.01, 0.30)
     if len(b):
         out["l_hip_width"] = float(b[:, 0].max() - b[:, 0].min())
@@ -350,4 +350,5 @@ def main():
     print("STAGE1 OK", OUT)
 
 
-main()
+if __name__ == "__main__" and os.path.basename(sys.argv[sys.argv.index("--python") + 1] if "--python" in sys.argv else "") == "stage1.py":
+    main()

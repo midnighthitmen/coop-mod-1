@@ -39,6 +39,7 @@ LENGTH = {
     "biacromial":    0.421 * K,   # bone to bone; arm pivots sit ~2.5 cm inside each end
     "hip_width":     0.349 * K,
     "chest_depth":   0.257 * K,
+    "chest_breadth": 0.335 * K,   # across the ribcage under the arms (ANSUR II chest breadth ~0.33 m)
     "waist_depth":   0.230 * K,   # fit young man: flatter than the survey's 0.255 abdominal depth
     "head_length":   0.203 * K,   # brow to back of skull
     "head_breadth":  0.156 * K,
