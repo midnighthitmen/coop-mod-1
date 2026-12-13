@@ -17,7 +17,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageFilter
 
 STAGE = os.path.abspath(sys.argv[1])
 REFS = os.path.abspath(sys.argv[2]) if len(sys.argv) > 2 else os.path.join(STAGE, "..", "..", "jack_refs")
-JS = [f for f in ("stage4.json", "stage3.json", "stage2.json", "stage1.json") if os.path.exists(os.path.join(STAGE, f))][0]
+JS = [f for f in ("stage5.json", "stage4.json", "stage3.json", "stage2.json", "stage1.json") if os.path.exists(os.path.join(STAGE, f))][0]
 D = json.load(open(os.path.join(STAGE, JS)))
 CUR = D["subjects"]["current"].get("label", "CURRENT")
 CAM = D["camera"]
@@ -154,16 +154,23 @@ def main():
     print("sheet:", out)
     print("shape match:", {k: round(v, 3) for k, v in ious.items()})
 
-    # stage 4+: colour views beside the full-body reference, and the fold review close-ups
+    # stage 4+: colour views beside the full-body reference, and the fold (stage 4) / hair (stage 5) close-ups
     if "col_front" in C["files"]:
+        pre = "hair_" if any(k.startswith("hair_") for k in C["files"]) else "fold_"
         cols = [label(load(C["files"]["col_" + v]), "%s  colour %s" % (CUR, v), (150, 190, 255))
                 for v in ("front", "q34", "side", "back")]
-        fp = os.path.join(REFS, "located_via_wiki/Jack_1.jpg")
-        if os.path.exists(fp):
-            r = Image.open(fp).convert("RGB")
-            r.thumbnail((RX, RY))
-            cols.append(label(r, "reference (BaS model render)", (255, 220, 120)))
-        folds = sorted(k for k in C["files"] if k.startswith("fold_"))
+        refs = [("located_via_wiki/Jack_1.jpg", "reference (BaS model render)")]
+        if pre == "hair_":
+            refs = [("located_via_wiki/Jack_2.jpg", "reference: BaS head"),
+                    ("located_via_wiki/Jack_Ryan_Portrait.png", "reference: BS1 ID photo"),
+                    ("located_via_wiki/Jackrescue.PNG", "reference: back of head")]
+        for rp, rl in refs:
+            fp = os.path.join(REFS, rp)
+            if os.path.exists(fp):
+                r = Image.open(fp).convert("RGB")
+                r.thumbnail((RX, RY))
+                cols.append(label(r, rl, (255, 220, 120)))
+        folds = sorted(k for k in C["files"] if k.startswith(pre))
         TS = 450
         per_row = 8
         nrows = (len(folds) + per_row - 1) // per_row
@@ -173,8 +180,8 @@ def main():
             page.paste(im, (i * RX, 0))
         for i, k in enumerate(folds):
             im = load(C["files"][k]).resize((TS, TS))
-            page.paste(label(im, k[5:].replace("_", " ")), ((i % per_row) * TS, RY + (i // per_row) * TS))
-        out = next_name("folds")
+            page.paste(label(im, k[len(pre):].replace("_", " ")), ((i % per_row) * TS, RY + (i // per_row) * TS))
+        out = next_name("hair" if pre == "hair_" else "folds")
         page.save(out)
         print("folds:", out)
 

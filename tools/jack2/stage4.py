@@ -78,7 +78,7 @@ def gap_check(outer, inner_objs, samples=4000):
     return bad / max(n, 1)
 
 
-def closeups(sc, data, coll_names, centres):
+def closeups(sc, data, coll_names, centres, prefix="fold_"):
     files = {}
     sc.render.engine = "CYCLES"
     sc.cycles.samples = SAMPLES
@@ -118,14 +118,15 @@ def closeups(sc, data, coll_names, centres):
         aim(lights["CKey"], around(c, yaw - 45, 40, 2.2), c)
         aim(lights["CFill"], around(c, yaw + 70, 5, 2.6), c)
         aim(lights["CRim"], around(c, yaw + 165, 30, 2.0), c)
-        f = os.path.join(OUT, "fold_%s.png" % name)
+        f = os.path.join(OUT, "%s%s.png" % (prefix, name))
         sc.render.filepath = f
         bpy.ops.render.render(write_still=True)
-        files["fold_" + name] = f
+        files[prefix + name] = f
     return files
 
 
-def main():
+def build_all():
+    """target mannequin + body + head + clothes (shared by stage 4 and later stages)"""
     bpy.ops.wm.read_factory_settings(use_empty=True)
     tc, tj = S1.build_target()
     c = S1.collection("body")
@@ -140,6 +141,13 @@ def main():
     jj["neck_y"] = neck_y
     cl = CL.build(cc, body, [hobs["head"]], jj)
     bpy.context.view_layer.update()
+    return dict(tc=tc, tj=tj, c=c, cage=cage, body=body, joints=joints, root=root, hobs=hobs, lm=lm, hcage=hcage,
+                cc=cc, cl=cl)
+
+
+def main():
+    B = build_all()
+    tc, tj, c, body, joints, hobs, cc, cl = (B[k] for k in ("tc", "tj", "c", "body", "joints", "hobs", "cc", "cl"))
 
     # ---- checks: garments never inside what is under them
     checks = {
@@ -217,4 +225,5 @@ def main():
     print("STAGE4 OK v%03d" % n, data["subjects"]["current"]["stats"])
 
 
-main()
+if __name__ == "__main__":
+    main()
