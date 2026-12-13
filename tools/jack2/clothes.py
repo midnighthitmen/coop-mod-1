@@ -33,6 +33,7 @@ SWEATER = {
     "band_h": 0.068,         # hem band depth
     "neck_cut_z": 1.596,     # body shell stops here round the neck; the roll-neck takes over
     "ease_torso": 0.017,     # loose, boxy
+    "belly_flatten": 0.020,  # ease taken off over the stomach front (user: side view looked pot-bellied)
     "ease_arm": 0.013,
     "min_gap": 0.006,
     "collar_front_top": 1.616, "collar_back_top": 1.660, "collar_fold": 0.068,   # folded roll-neck 6-8 cm
@@ -309,6 +310,9 @@ def sweater(body, under_objs, coll, mats, joints):
         else:
             # boxy body: more ease in the hollows (small of the back, under the chest) than over the shoulders
             e += 0.006 * smoothstep(1.45, 1.25, p.z)
+            # flatter belly: less ease over the stomach front (the knit falls from the chest, it does not balloon)
+            fr = max(0.0, -v.normal.y)
+            e -= sw["belly_flatten"] * fr * fr * bump(p.z, 1.24, 0.12) * smoothstep(1.15, 1.22, p.z)
         v.co = p + v.normal * e
     # 2. melt the anatomy (pecs, shoulder blades, spine groove) into cloth
     taubin(bm, 60)
@@ -345,7 +349,9 @@ def sweater(body, under_objs, coll, mats, joints):
             side = 1 if p.x >= 0 else -1
             ang = math.atan2(p.x, -p.y)          # 0 = front centre
             # blousing over the hem band
-            dn += 0.007 * bump(p.z, shell_bottom + 0.040, 0.030) - 0.004 * bump(p.z, shell_bottom + 0.004, 0.010)
+            # (half as much at the front centre, so the stomach doesn't push out in side view)
+            fblouse = 1.0 - 0.5 * max(0.0, math.cos(ang)) ** 2
+            dn += 0.007 * fblouse * bump(p.z, shell_bottom + 0.040, 0.030) - 0.004 * bump(p.z, shell_bottom + 0.004, 0.010)
             # soft horizontal folds where the body blouses over the band (stronger at the sides and back)
             sideness = 0.55 + 0.45 * abs(math.sin(ang))
             dn += 0.0030 * sideness * math.sin((p.z - shell_bottom) / 0.030 * math.pi + 0.6 * math.sin(ang * 3)) * \
