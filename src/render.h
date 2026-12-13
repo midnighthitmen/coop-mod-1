@@ -15,8 +15,11 @@ struct RBody {
     std::vector<float> skin;                            // our model: one 3x4 matrix (rows) per bone, model -> world
     std::vector<RBone> bones; std::vector<int> parents; // dev stick figure (when skin is empty)
 };
-// Our player model (coop\jack.jbm): its skeleton, for the game thread. ok = false if the file is missing or bad.
-struct RModelInfo { bool ok = false; std::vector<std::string> names; std::vector<int> parents; std::vector<RVec> bind; };
+// A computed ("virtual") bone of our rig: 0 = follows the stand-in bone of the same name; 1 = counter-twist (a parent,
+// b limb bone, c the bone its length points to), 2 = twist share (a parent, b child), 3 = half angle (a parent, b child).
+struct RRule { int kind = 0, a = -1, b = -1, c = -1; float f = 0; };
+// Our player model (coop\jack\jack.jbm): its skeleton, for the game thread. ok = false if the file is missing or bad.
+struct RModelInfo { bool ok = false; std::vector<std::string> names; std::vector<int> parents; std::vector<RVec> bind; std::vector<RRule> rules; };
 RModelInfo RenderModelInfo();
 void RenderSetFrame(const RCamera& cam, const std::vector<RBody>& bodies);   // game thread: what to draw next
 

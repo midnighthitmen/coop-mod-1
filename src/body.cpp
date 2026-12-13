@@ -10,6 +10,7 @@
 #include "engine.h"
 #include "script.h"
 #include "render.h"
+#include "rigmath.h"
 #include "log.h"
 
 // Player bodies: our own model, drawn by us (render.cpp), moved by the bones of a hidden stand-in splicer that the
@@ -31,20 +32,7 @@ static RCamera s_cam;               // the camera of the frame the game is build
 static unsigned s_calcViews = 0;
 static bool s_test = false;
 
-// ---------- small maths: 3x3 rotation matrices stored as columns (x, y, z axes) ----------
-struct M3 { RVec c[3]; };
-static RVec Add(RVec a, RVec b) { return { a.x + b.x, a.y + b.y, a.z + b.z }; }
-static RVec Sub(RVec a, RVec b) { return { a.x - b.x, a.y - b.y, a.z - b.z }; }
-static RVec Mul(const M3& m, RVec v) { return { m.c[0].x * v.x + m.c[1].x * v.y + m.c[2].x * v.z, m.c[0].y * v.x + m.c[1].y * v.y + m.c[2].y * v.z, m.c[0].z * v.x + m.c[1].z * v.y + m.c[2].z * v.z }; }
-static M3 MulM(const M3& a, const M3& b) { M3 r; for (int i = 0; i < 3; ++i) r.c[i] = Mul(a, b.c[i]); return r; }
-static M3 T(const M3& m) {
-    M3 r;
-    r.c[0] = { m.c[0].x, m.c[1].x, m.c[2].x }; r.c[1] = { m.c[0].y, m.c[1].y, m.c[2].y }; r.c[2] = { m.c[0].z, m.c[1].z, m.c[2].z };
-    return r;
-}
-static float Len(RVec v) { return sqrtf(v.x * v.x + v.y * v.y + v.z * v.z); }
-static RVec Norm(RVec v) { float l = Len(v); return l > 1e-6f ? RVec{ v.x / l, v.y / l, v.z / l } : RVec{ 1, 0, 0 }; }
-static RVec Cross(RVec a, RVec b) { return { a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x }; }
+// ---------- small maths (rigmath.h): 3x3 rotations stored as columns (x, y, z axes), quaternions ----------
 static M3 Ortho(RVec x, RVec y, RVec z) {   // clean rotation from the bone's axes; keeps their handedness
     M3 m; m.c[0] = Norm(x);
     RVec zz = Norm(Cross(m.c[0], y));
@@ -60,7 +48,7 @@ static M3 Ortho(RVec x, RVec y, RVec z) {   // clean rotation from the bone's ax
 static M3 Yaw(int yaw) { float a = yaw * kToRad, c = cosf(a), s = sinf(a); M3 m; m.c[0] = { c, s, 0 }; m.c[1] = { -s, c, 0 }; m.c[2] = { 0, 0, 1 }; return m; }
 
 // ---------- the stand-in's resting pose (per model), measured once on a hidden copy that never animates ----------
-struct Rest { std::vector<std::string> names; std::vector<GhostBoneName> fnames; std::vector<RVec> pos; std::vector<M3> rot; float feet = 0; };   // actor-local; feet = lowest bone (below 0)
+struct Rest { std::vector<std::string> names; std::vector<GhostBoneName> fnames; std::vector<int> parents; std::vector<RVec> pos; std::vector<M3> rot; float feet = 0; };   // actor-local; feet = lowest bone (below 0)
 static std::map<std::string, Rest> s_rest;            // by stand-in model name
 struct Probe { void* actor = nullptr; int index = -1; DWORD at = 0; std::string mesh; };
 static Probe s_probe;
@@ -76,6 +64,8 @@ static int ActorYaw(void* a) { static int off = EnginePropertyOffset(ActorClass(
 // size; positions are scaled back up by StandInCoords.
 static float kTiny = 0.05f;
 static float kSole = 1.5f;   // the sole of the foot is a little below the toe bone   // dev: !upperanim tiny N
+static const float kOurSole = -85.0f;   // our model's soles (tools/jack2/stage8.py: actor centre 85 units above them)
+static bool s_devFeet = true;           // dev: !upperanim feet 0 = no pelvis scaling / foot IK
 static void SetTiny(void* a, bool tiny) {
     static void* fn = ScriptFindFunction(EngineFindClass("Engine", "Actor"), "SetDrawScale");
     ScriptParams p(fn); p.set<float>("NewScale", tiny ? kTiny : 1.0f);
@@ -110,7 +100,26 @@ static bool MeasureRest(void* actor, Rest& r) {
         lo = fminf(lo, lp.z); hi = fmaxf(hi, lp.z);
     }
     r.feet = lo;
+    r.parents = parents;
     return hi - lo > 80;   // a real standing pose (not all bones in one spot)
+}
+
+// Numbers only: the stand-in's resting skeleton (actor-local, facing +X), so tools/jack2/rest_compare.py can check
+// our bones' rest directions against it. coop\standin_rest.txt, one block per stand-in model, rewritten each session.
+static void WriteRestLog(const std::string& mesh, const Rest& r) {
+    static bool first = true;
+    wchar_t path[MAX_PATH]; swprintf_s(path, L"%sstandin_rest.txt", ModFolder());
+    FILE* f = _wfopen(path, first ? L"w" : L"a");
+    first = false;
+    if (!f) return;
+    fprintf(f, "model %s %d feet %.3f\n", mesh.c_str(), (int)r.names.size(), r.feet);
+    for (size_t i = 0; i < r.names.size(); ++i) {
+        const M3& m = r.rot[i]; int p = i < r.parents.size() ? r.parents[i] : -1;
+        fprintf(f, "%s %s %.3f %.3f %.3f  %.5f %.5f %.5f  %.5f %.5f %.5f  %.5f %.5f %.5f\n", r.names[i].c_str(),
+                p >= 0 && p < (int)r.names.size() ? r.names[p].c_str() : "-", r.pos[i].x, r.pos[i].y, r.pos[i].z,
+                m.c[0].x, m.c[0].y, m.c[0].z, m.c[1].x, m.c[1].y, m.c[1].z, m.c[2].x, m.c[2].y, m.c[2].z);
+    }
+    fclose(f);
 }
 
 static void ProbeTick(const std::string& wantMesh) {
@@ -119,7 +128,7 @@ static void ProbeTick(const std::string& wantMesh) {
         if (EngineObject(s_probe.index) != s_probe.actor) { s_probe = Probe(); return; }
         if (now - s_probe.at < 600) return;
         Rest r;
-        if (MeasureRest(s_probe.actor, r)) { s_rest[s_probe.mesh] = r; Log("Body: resting pose of %s measured (%d bones)", s_probe.mesh.c_str(), (int)r.names.size()); }
+        if (MeasureRest(s_probe.actor, r)) { s_rest[s_probe.mesh] = r; Log("Body: resting pose of %s measured (%d bones)", s_probe.mesh.c_str(), (int)r.names.size()); WriteRestLog(s_probe.mesh, r); }
         else { s_probeFailed.insert(s_probe.mesh); Log("Body: could not measure the resting pose of %s - showing the stand-in instead", s_probe.mesh.c_str()); }
         GhostDestroy(s_probe.actor);
         s_probe = Probe();
@@ -306,6 +315,7 @@ void BodyDevUpperAnim(const char* arg) {
     if (!strcmp(slot, "firechannel")) s_devFireChannel = atoi(name);
     if (!strcmp(slot, "flip")) s_devFlip = atoi(name);
     if (!strcmp(slot, "tiny")) { kTiny = (float)atof(name); s_devRetiny = true; }
+    if (!strcmp(slot, "feet")) s_devFeet = atoi(name) != 0;
     ++s_devGen;
     Log("Body: dev upper anim %s = '%s'", slot, name);
 }
@@ -446,24 +456,6 @@ static void PlaceHeldOnStandIn(Tracked& t) {
 }
 
 // ---------- rotations: quaternion blend ----------
-struct Q { float w, x, y, z; };
-static Q ToQ(const M3& m) {
-    float m00 = m.c[0].x, m11 = m.c[1].y, m22 = m.c[2].z, tr = m00 + m11 + m22; Q q;
-    if (tr > 0) { float s = sqrtf(tr + 1) * 2; q = { 0.25f * s, (m.c[1].z - m.c[2].y) / s, (m.c[2].x - m.c[0].z) / s, (m.c[0].y - m.c[1].x) / s }; }
-    else if (m00 > m11 && m00 > m22) { float s = sqrtf(1 + m00 - m11 - m22) * 2; q = { (m.c[1].z - m.c[2].y) / s, 0.25f * s, (m.c[1].x + m.c[0].y) / s, (m.c[2].x + m.c[0].z) / s }; }
-    else if (m11 > m22) { float s = sqrtf(1 + m11 - m00 - m22) * 2; q = { (m.c[2].x - m.c[0].z) / s, (m.c[1].x + m.c[0].y) / s, 0.25f * s, (m.c[2].y + m.c[1].z) / s }; }
-    else { float s = sqrtf(1 + m22 - m00 - m11) * 2; q = { (m.c[0].y - m.c[1].x) / s, (m.c[2].x + m.c[0].z) / s, (m.c[2].y + m.c[1].z) / s, 0.25f * s }; }
-    return q;
-}
-static M3 FromQ(Q q) {
-    float n = sqrtf(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z); if (n < 1e-6f) n = 1;
-    q = { q.w / n, q.x / n, q.y / n, q.z / n };
-    M3 m;
-    m.c[0] = { 1 - 2 * (q.y * q.y + q.z * q.z), 2 * (q.x * q.y + q.w * q.z), 2 * (q.x * q.z - q.w * q.y) };
-    m.c[1] = { 2 * (q.x * q.y - q.w * q.z), 1 - 2 * (q.x * q.x + q.z * q.z), 2 * (q.y * q.z + q.w * q.x) };
-    m.c[2] = { 2 * (q.x * q.z + q.w * q.y), 2 * (q.y * q.z - q.w * q.x), 1 - 2 * (q.x * q.x + q.y * q.y) };
-    return m;
-}
 static M3 Blend(const M3& a, const M3& b, float w) {   // a -> b
     if (w <= 0) return a;
     if (w >= 1) return b;
@@ -487,7 +479,7 @@ static M3 PitchRot(RVec f, float a) {
 // Which of our bones the upper-body animation drives (Spine1 and everything above it), and how much of the
 // look-up/down angle each one takes: with a weapon the arms aim with the full angle (spine 30 %, 60 %, then 100 %
 // from the neck on); without one only the neck and head turn.
-struct BoneShares { bool ready = false; std::vector<bool> upper; std::vector<float> aim, look; int hand = -1; };
+struct BoneShares { bool ready = false; std::vector<bool> upper; std::vector<float> aim, look; int hand = -1, pelvis = -1, thigh[2] = { -1, -1 }, calf[2] = { -1, -1 }, foot[2] = { -1, -1 }; };
 static BoneShares s_shares;
 static void MakeShares() {
     if (s_shares.ready) return;
@@ -496,6 +488,14 @@ static void MakeShares() {
     auto find = [&](const char* nm) { for (int i = 0; i < n; ++i) if (_stricmp(s_model.names[i].c_str(), nm) == 0) return i; return -1; };
     int sp1 = find("Bip01_Spine1"), sp2 = find("Bip01_Spine2"), neck = find("bip01_neck"), head = find("bip01_head");
     s_shares.hand = find("Bip01_R_Hand");
+    s_shares.pelvis = find("Bip01_Pelvis");
+    const char* sides[2] = { "L", "R" };
+    for (int k = 0; k < 2; ++k) {
+        char b[32];
+        snprintf(b, 32, "Bip01_%s_Thigh", sides[k]); s_shares.thigh[k] = find(b);
+        snprintf(b, 32, "Bip01_%s_Calf", sides[k]); s_shares.calf[k] = find(b);
+        snprintf(b, 32, "Bip01_%s_Foot", sides[k]); s_shares.foot[k] = find(b);
+    }
     s_shares.upper.assign(n, false); s_shares.aim.assign(n, 0); s_shares.look.assign(n, 0);
     for (int i = 0; i < n; ++i) {
         for (int b = i; b >= 0; b = s_model.parents[b]) {
@@ -563,23 +563,47 @@ static bool Pose(Tracked& t, RBody& out) {
             Log("Body: dev Jack: lowest mapped bone %d at %.1f below centre; stand-in collision half-height %.1f; my half-height %.1f", li, -lo, Rd<float>(t.actor, ch), me ? Rd<float>(me, ch) : -1.0f);
         }
     }
-    out.skin.resize(nb * 12);
-    const M3 I{ { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } } };
+    // 1. turns: the stand-in's (blended with the upper-body stand-in, tipped by the look angle); a bone it lacks
+    //    follows its parent; the computed bones (twist, half-angle) come at the end
+    const M3 I = Ident();
+    std::vector<RVec> standPos = pos;   // where the stand-in's own bones are (its feet, for the IK)
+    std::vector<RVec> bindW(nb);
     for (int i = 0; i < nb; ++i) {   // parents come before children in the file
         int p = s_model.parents[i];
+        bindW[i] = Add(Mul(ra, s_model.bind[i]), loc);
         if (have[i]) {
             if (useUpper && s_shares.upper[i]) { M3 du; float c[12]; if (BoneDelta(u.actor, rest, t.map[i], rau, du, c)) delta[i] = Blend(delta[i], du, u.weight); }
             float share = u.weight * s_shares.aim[i] + (1 - u.weight) * s_shares.look[i];
             if (share > 0 && pitch != 0) delta[i] = MulM(PitchRot(ra.c[0], pitch * share), delta[i]);
         } else delta[i] = p >= 0 ? delta[p] : I;
-        RVec bindW = Add(Mul(ra, s_model.bind[i]), loc);
-        if (p >= 0) {
-            RVec bindP = Add(Mul(ra, s_model.bind[p]), loc);
-            pos[i] = Add(pos[p], Mul(delta[p], Sub(bindW, bindP)));
-        } else if (!have[i]) pos[i] = bindW;
-        // skin matrix: model-space vertex -> world.  v' = delta * (ra * v + loc - bindW) + pos
+    }
+    // 2. the pelvis goes where the stand-in's is, its height above the floor scaled to our legs (the splicer's are
+    //    longer); then the feet are put back on the stand-in's footprints by bending our knees (two-bone IK)
+    int pel = s_shares.pelvis;
+    if (pel < 0 || !have[pel]) { for (int i = 0; i < nb; ++i) if (s_model.parents[i] < 0) pos[i] = have[i] ? pos[i] : bindW[i]; }
+    float soleW = loc.z + rest.feet - kSole;   // the stand-in's soles (rest positions are actor-local)
+    auto aboveTheirSole = [&](int k) { return rest.pos[k].z - (rest.feet - kSole); };
+    if (s_devFeet && pel >= 0 && have[pel]) {
+        float theirs = aboveTheirSole(t.map[pel]), ours = s_model.bind[pel].z - kOurSole;
+        if (theirs > 10 && ours > 10) pos[pel].z = soleW + (pos[pel].z - soleW) * ours / theirs;
+    }
+    RigPositions(s_model.parents, bindW, delta, pos);
+    if (s_devFeet) {
+        for (int sd = 0; sd < 2; ++sd) {
+            int th = s_shares.thigh[sd], ca = s_shares.calf[sd], fo = s_shares.foot[sd];
+            if (th < 0 || ca < 0 || fo < 0 || !have[fo] || !have[th] || !have[ca]) continue;
+            RVec target = standPos[fo];
+            target.z += (s_model.bind[fo].z - kOurSole) - aboveTheirSole(t.map[fo]);
+            RigTwoBone(pos[th], pos[ca], pos[fo], target, Mul(delta[th], ra.c[0]), delta[th], delta[ca]);
+        }
+        RigPositions(s_model.parents, bindW, delta, pos);
+    }
+    RigVirtual(s_model.rules, bindW, delta, pos);
+    // 3. skin matrices: model-space vertex -> world.  v' = delta * (ra * v + loc - bindW) + pos
+    out.skin.resize(nb * 12);
+    for (int i = 0; i < nb; ++i) {
         M3 r = MulM(delta[i], ra);
-        RVec tr = Add(Mul(delta[i], Sub(loc, bindW)), pos[i]);
+        RVec tr = Add(Mul(delta[i], Sub(loc, bindW[i])), pos[i]);
         float* m = &out.skin[i * 12];
         m[0] = r.c[0].x; m[1] = r.c[1].x; m[2] = r.c[2].x; m[3] = tr.x;
         m[4] = r.c[0].y; m[5] = r.c[1].y; m[6] = r.c[2].y; m[7] = tr.y;

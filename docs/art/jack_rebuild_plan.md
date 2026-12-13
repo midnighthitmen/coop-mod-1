@@ -38,4 +38,13 @@ automated checks; change one thing at a time; show the sheet before moving on.
 8. **Renderer upgrades (body.cpp / render.cpp)** - normal + mask maps, skin wrap/pre-integrated lighting and
    two specular lobes, wool sheen, specular occlusion, match the game's fog and tone mapping; foot IK + pelvis
    height scaling; posture layer; support-hand IK for two-handed guns; corrective shapes later.
+   - *Part 1 done (2026-12-13):* model file v3 + our own BC1/3/4/5 DDS encoder (tools/jack2/stage8.py,
+     stage8_tex.py, dds.py -> assets/jack/), shader compiled at build time (src/jack.hlsl) with normal + mask maps,
+     skin wrap diffuse / blurred red normal / two specular lobes / translucency, wool sheen, twill and leather
+     specular, specular occlusion, hair shell + cards with strand highlights, eyes + glassy corneas; the 14 virtual
+     bones solved in the mod (src/rigmath.h, checked against rig.py by tools/jackview); pelvis height scaled to our
+     legs + two-bone foot IK on the stand-in's footprints; the stand-in's rest pose logged (coop/standin_rest.txt)
+     for tools/jack2/rest_compare.py.
+   - *Part 2 (after an in-game look):* match the game's fog (read its constants), posture layer, support-hand IK
+     for two-handed guns, a lighter far-distance model, rest directions fixed from the real splicer log.
 9. **In-game judging** - Jack next to a splicer in three lighting setups; fix; release.

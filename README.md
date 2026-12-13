@@ -9,7 +9,7 @@ Players connect through Steam and invite friends from the Steam friends list.
 
 ## Install / uninstall
 1. Close the game.
-2. Copy `dinput8.dll` and the `coop` folder (it holds `jack.jbm`, the player model) into
+2. Copy `dinput8.dll` and the `coop` folder (it holds `jack\`, the player model and its textures) into
    `steamapps\common\BioShock Remastered\Build\Final` (the folder with `BioshockHD.exe`).
 3. Start the game. A small "BioShock Co-op" box shows in the top-left corner. Press **F10** for the co-op menu.
 
@@ -18,8 +18,8 @@ Uninstall: delete `dinput8.dll` and the `coop` folder from `Build\Final`.
 ## How it works
 Every player runs their own copy of the game world. The mod keeps the worlds together:
 - **Lobbies:** host (public, friends only or password), invite Steam friends, or find a game in the lobby list.
-- **Seeing each other:** every other player is shown as Jack - our own model (dark knit sweater, slacks, chain
-  tattoos on the wrists), moved by the game's own walk/run/idle animations, holding the weapon that player has
+- **Seeing each other:** every other player is shown as Jack - our own model (cream cable-knit roll-neck, charcoal
+  trousers, two-tone shoes, chain tattoos on the wrists; textured, with his own skin, wool and hair shading), moved by the game's own walk/run/idle animations, holding the weapon that player has
   out (wrench, pistol, machine gun, shotgun, grenade launcher, chemical thrower or crossbow; empty hands while
   using a plasmid), aiming it where they look (up and down too), with a recoil kick on every shot, the reload
   animation when they reload, wrench swings and a throwing motion when they cast a plasmid - with their Steam name and distance above their head, visible through walls, plus an
@@ -45,8 +45,8 @@ Every player runs their own copy of the game world. The mod keeps the worlds tog
 - Each game still runs its own enemy brains: during a fight an enemy can be in a slightly different spot in
   each player's game. Turrets, cameras and alarm robots aren't shared yet (each player's own turrets shoot
   only at them).
-- Jack is a first version: he moves with the splicers' animations (so he walks, aims and reloads like them - long
-  guns are held like a pistol). Plasmid effects don't show on his hands. Without `coop\jack.jbm` the old stand-in splicer body is shown instead.
+- Jack moves with the splicers' animations (so he walks, aims and reloads like them - long guns are held like a
+  pistol); his feet are fitted to the floor by the mod. Plasmid effects don't show on his hands. Without `coop\jack\` the old stand-in splicer body is shown instead.
 - The co-op menu is an overlay (F10), not part of the game's own menu yet.
 
 See `docs/analysis_and_plan.md` for the design and the roadmap.

@@ -24,3 +24,5 @@ obj/
 config/user*.ini
 *.log
 __pycache__/
+# the player model made by tools/jack2 (big, rebuilt by the scripts; shipped in the release zip)
+assets/jack/
