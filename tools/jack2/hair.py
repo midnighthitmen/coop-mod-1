@@ -90,8 +90,9 @@ def thickness(p, hl):
     t += (hs["top_t"] - t) * w_top
     right = 1.0 - 0.6 * smoothstep(hs["part_x"] - 0.004, hs["part_x"] + 0.004, p.x)
     t += hs["lift"] * right * w_top * bump(p.y, -0.056, 0.020)  # the front lifts, more on the big side of the part
-    pg = bump(p.x - hs["part_x"], 0.0, 0.0035) * smoothstep(0.045, 0.015, p.y) * smoothstep(1.838, 1.852, p.z)
-    t *= 1.0 - 0.7 * pg                                           # groove along the part
+    pd, pw = part_fields(p)
+    pg = bump(pd, 0.0, 0.0035) * pw
+    t *= 1.0 - 0.85 * pg                                          # groove along the part
     return max(0.0006, t * fade)
 
 
@@ -169,6 +170,70 @@ def attr_material(name, col, rough, attr, alpha_scale=1.0, method="DITHERED"):
     return m
 
 
+# ------------------------------------------------------------------------------------------- the part line
+def part_fields(p):
+    """(signed distance across the part line in m, weight along it): the part runs from the front hairline back
+    to just before the crown, with a slight wander so it is not ruler-straight"""
+    d = p.x - HAIR["part_x"] - 0.0006 * math.sin(p.y * 170.0) - 0.0003 * math.sin(p.y * 410.0 + 1.3)
+    w = smoothstep(0.042, 0.018, p.y) * smoothstep(1.80, 1.815, p.z)
+    return d, w
+
+
+def set_part_attrs(ob):
+    vals = [part_fields(ob.matrix_world @ v.co) for v in ob.data.vertices]
+    set_point_attr(ob, "partd", [a for a, _ in vals])
+    set_point_attr(ob, "partw", [b for _, b in vals])
+
+
+def apply_part(m, line_w, dark, dark_w=0.0035):
+    """shader: open a thin line of scalp at the part (alpha) and darken the hair just beside it (root shadow).
+    The distance is a linear field per vertex, so it interpolates exactly and the line stays sharp per pixel."""
+    nt = m.node_tree
+    b = nt.nodes["Principled BSDF"]
+    ad = nt.nodes.new("ShaderNodeAttribute")
+    ad.attribute_name = "partd"
+    aw = nt.nodes.new("ShaderNodeAttribute")
+    aw.attribute_name = "partw"
+
+    def node(op, a=None, b_=None, c=None):
+        n = nt.nodes.new("ShaderNodeMath")
+        n.operation = op
+        for i, x in enumerate((a, b_, c)):
+            if x is None:
+                continue
+            if isinstance(x, (int, float)):
+                n.inputs[i].default_value = x
+            else:
+                nt.links.new(x, n.inputs[i])
+        return n.outputs["Value"]
+
+    def gauss(width):
+        q = node("DIVIDE", ad.outputs["Fac"], width)
+        e = node("MULTIPLY", node("MULTIPLY", q, q), -0.5)
+        return node("MULTIPLY", node("EXPONENT", e), aw.outputs["Fac"])
+
+    keep = node("SUBTRACT", 1.0, gauss(line_w))                   # alpha *= 1 - line
+    old = b.inputs["Alpha"].links[0].from_socket
+    nt.links.new(node("MULTIPLY", old, keep), b.inputs["Alpha"])
+    if dark <= 0.0:
+        return
+    dk = node("MULTIPLY_ADD", gauss(dark_w), -dark, 1.0)          # colour *= 1 - dark * band
+    bc = b.inputs["Base Color"]
+    mx = nt.nodes.new("ShaderNodeMix")
+    mx.data_type = "RGBA"
+    mx.blend_type = "MULTIPLY"
+    mx.inputs["Factor"].default_value = 1.0
+    if bc.links:
+        nt.links.new(bc.links[0].from_socket, mx.inputs["A"])
+    else:
+        mx.inputs["A"].default_value = tuple(bc.default_value)
+    cv = nt.nodes.new("ShaderNodeCombineColor")
+    for k in ("Red", "Green", "Blue"):
+        nt.links.new(dk, cv.inputs[k])
+    nt.links.new(cv.outputs["Color"], mx.inputs["B"])
+    nt.links.new(mx.outputs["Result"], bc)
+
+
 # ------------------------------------------------------------------------------------------- 1. paint decal
 def paint(head, ear_bvh, eye, coll, hs=HAIR):
     bm = eval_bm(head)
@@ -182,8 +247,10 @@ def paint(head, ear_bvh, eye, coll, hs=HAIR):
         v.co = v.co + v.normal * 0.00025
     vals = [val[v] for v in bm.verts]
     m = attr_material("HairPaint", tuple(c * 1.1 for c in hs["colour"]), 0.6, "paint", 0.92, "BLENDED")
+    apply_part(m, 0.0009, 0.0)
     ob = CL.bm_object(bm, "jack_hair_paint", coll, [m])
     set_point_attr(ob, "paint", vals)
+    set_part_attrs(ob)
     return ob
 
 
@@ -208,6 +275,7 @@ def helmet(head, ear_bvh, coll, hs=HAIR):
     streak = [v.co - d * (v.co.dot(d) * 0.94) for v, d in zip(bm.verts, dirs)]
     ob = CL.bm_object(bm, "jack_hair_helmet", coll, [helmet_material(hs)])
     set_point_attr(ob, "fade", fade)
+    set_part_attrs(ob)
     for name, vals in (("streak", streak), ("comb", dirs)):
         a = ob.data.attributes.new(name, "FLOAT_VECTOR", "POINT")
         a.data.foreach_set("vector", np.array([tuple(x) for x in vals], dtype=np.float32).ravel())
@@ -252,6 +320,7 @@ def helmet_material(hs=HAIR):
     b.inputs["Anisotropic Rotation"].default_value = 0.0   # tangent = strand direction
     b.inputs["Specular IOR Level"].default_value = 0.25
     b.inputs["Specular Tint"].default_value = (0.62, 0.48, 0.36, 1)
+    apply_part(m, 0.0011, 0.45)
     return m
 
 
@@ -429,14 +498,15 @@ def cards(helm_ob, hbvh, hmask, ear_bvh, img, coll, rng_seed=11):
             elif m < 0.6:
                 continue
             reg = region(p, n)
-            if reg <= 1 and abs(p.x - px) < 0.003:
+            pd, pw = part_fields(p)
+            if reg <= 1 and abs(pd) < 0.0025 + 0.0015 * pw:
                 continue
             if cfg["where"] == "top" and reg > 1:
                 continue
             wi = 0 if reg <= 1 else (1 if reg == 2 else 2)
             width = cfg["w"][wi] * rng.uniform(0.85, 1.15)
             if reg <= 1:                                       # never straddle the part
-                width = min(width, 2.0 * abs(p.x - px) + 0.004)
+                width = min(width, 2.0 * max(abs(pd) - 0.0015 * pw, 0.0) + 0.004)
             lo, hi = cfg["L"][reg]
             L = rng.uniform(lo, hi)
             d0 = flow(p, n)
