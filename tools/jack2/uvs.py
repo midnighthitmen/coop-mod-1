@@ -21,13 +21,14 @@ from mathutils import Vector
 REGIONS = {
     # skin set
     "head": 1, "ear": 2, "body_hidden": 3, "hand_back_L": 4, "hand_palm_L": 5, "hand_back_R": 6, "hand_palm_R": 7,
+    "face": 8,
     # cloth set
     "sw_front": 10, "sw_back": 11, "sleeve_L": 12, "sleeve_R": 13, "collar": 14, "hem": 15, "cuff_L": 16,
     "cuff_R": 17, "trousers_L": 20, "trousers_R": 21, "shoe_L": 30, "shoe_R": 31, "shoe_bottom": 32, "sole": 33,
     "lace": 34,
 }
 # linear texel-density factor per region (relative)
-DENSITY = {"head": 1.25, "body_hidden": 0.15, "shoe_bottom": 0.4, "sole": 0.5, "lace": 0.7}
+DENSITY = {"face": 1.6, "head": 0.8, "body_hidden": 0.15, "shoe_bottom": 0.4, "sole": 0.5, "lace": 0.7}
 SIZE = 2048
 MARGIN_PX = 16
 SKIN_SET = ["jack_head_cage", "jack_ear_L", "jack_ear_R", "jack_body"]
@@ -91,14 +92,20 @@ def _seams_between(bm, lab, extra=None):
 
 
 def rules_head(bm, mw, ctx):
-    lab = {f: "head" for f in bm.faces}
+    """face = its own island at higher density: the cut runs just in front of the ears (sideburn), under the jaw
+    and across the top of the forehead 1.5 cm inside the hair; the rest of the head opens along the back
+    midline (crown to nape) under the hair"""
+    lab = {}
+    for f in bm.faces:
+        p = mw @ f.calc_center_median()
+        lab[f] = "face" if (p.y < -0.002 and 1.630 < p.z < 1.845) else "head"
+    lab = _smooth_labels(bm, lab, 3)
     eps = 1e-5
-    n = 0
-    for e in bm.edges:
-        a, b = (mw @ v.co for v in e.verts)
-        e.seam = abs(a.x) < eps and abs(b.x) < eps and min(a.y, b.y) > 0.005
-        n += e.seam
-    return lab, n
+
+    def back(e, a, b):
+        p, q = (mw @ v.co for v in e.verts)
+        return abs(p.x) < eps and abs(q.x) < eps and min(p.y, q.y) > 0.005
+    return lab, _seams_between(bm, lab, back)
 
 
 def rules_ear(bm, mw, ctx):
@@ -359,7 +366,41 @@ def bias_islands(ob):
     return len(isl)
 
 
-def pack(objs):
+def orient_islands(ob, up_of):
+    """rotate each island so the garment's 'up' (up_of(region, world point) -> unit vector) points along +V:
+    knit wales, rib and twill in the tiling detail maps then run the right way on every island"""
+    inv = {v: k for k, v in REGIONS.items()}
+    me = ob.data
+    reg = np.zeros(len(me.polygons), np.float32)
+    me.attributes["region"].data.foreach_get("value", reg)
+    bm = bmesh.new()
+    bm.from_mesh(me)
+    mw = ob.matrix_world
+    uv = bm.loops.layers.uv.active
+    bm.faces.ensure_lookup_table()
+    for faces in uv_islands(bm, uv):
+        r = inv[int(Counter(int(reg[f.index]) for f in faces).most_common(1)[0][0])]
+        loops = [l for f in faces for l in f.loops]
+        P = np.array([tuple(mw @ l.vert.co) for l in loops])
+        U = np.array([tuple(l[uv].uv) for l in loops])
+        c3 = P.mean(0)
+        up = np.array(tuple(up_of(r, Vector(tuple(c3)))))
+        f = P @ up
+        A = np.c_[U, np.ones(len(U))]
+        (a, b, _), *_ = np.linalg.lstsq(A, f, rcond=None)
+        if abs(a) + abs(b) < 1e-9:
+            continue
+        ang = math.pi / 2 - math.atan2(b, a)
+        ca, sa = math.cos(ang), math.sin(ang)
+        cu = U.mean(0)
+        for l in loops:
+            x, y = l[uv].uv.x - cu[0], l[uv].uv.y - cu[1]
+            l[uv].uv = Vector((cu[0] + ca * x - sa * y, cu[1] + sa * x + ca * y))
+    bm.to_mesh(me)
+    bm.free()
+
+
+def pack(objs, rotate=True):
     _object_mode()
     bpy.ops.object.select_all(action="DESELECT")
     for ob in objs:
@@ -370,7 +411,7 @@ def pack(objs):
     ts.use_uv_select_sync = True
     bpy.ops.mesh.select_all(action="SELECT")
     bpy.ops.uv.select_all(action="SELECT")
-    bpy.ops.uv.pack_islands(udim_source="CLOSEST_UDIM", rotate=True, rotate_method="ANY", scale=True,
+    bpy.ops.uv.pack_islands(udim_source="CLOSEST_UDIM", rotate=rotate, rotate_method="ANY", scale=True,
                             merge_overlap=False, margin_method="FRACTION", margin=MARGIN_PX / SIZE,
                             shape_method="CONCAVE")
     bpy.ops.object.mode_set(mode="OBJECT")
@@ -496,9 +537,19 @@ def run(objs_by_name, joints, trousers_ob, body_ob=None):
         r = unwrap_object(ob, ctx)
         r["islands"] = bias_islands(ob)
         rep["objects"][name] = r
+    arm_up = {sx: -ctx["arm"][sx][1] for sx in (1, -1)}        # toward the shoulder
+
+    def up_of(r, p):
+        if r in ("sleeve_L", "cuff_L"):
+            return arm_up[1]
+        if r in ("sleeve_R", "cuff_R"):
+            return arm_up[-1]
+        return Vector((0, 0, 1))
+    for name in CLOTH_SET:
+        orient_islands(objs_by_name[name], up_of)
     for key, names in (("skin", SKIN_SET), ("cloth", CLOTH_SET)):
         objs = [objs_by_name[n] for n in names]
-        pack(objs)
+        pack(objs, rotate=(key == "skin"))
         dens, cover = density_report(objs)
         rep[key] = {"px_per_cm": dens, "uv_cover": cover, "overlap_faces": overlap_faces(objs),
                     "boxes": region_boxes(objs)}

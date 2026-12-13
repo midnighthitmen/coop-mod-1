@@ -13,6 +13,7 @@ import numpy as np
 import texlib as T
 
 R = {"head": 1, "ear": 2, "body_hidden": 3, "hand_back_L": 4, "hand_palm_L": 5, "hand_back_R": 6, "hand_palm_R": 7,
+     "face": 8,
      "sw_front": 10, "sw_back": 11, "sleeve_L": 12, "sleeve_R": 13, "collar": 14, "hem": 15, "cuff_L": 16,
      "cuff_R": 17, "trousers_L": 20, "trousers_R": 21, "shoe_L": 30, "shoe_R": 31, "shoe_bottom": 32, "sole": 33,
      "lace": 34}
@@ -96,12 +97,68 @@ def chain_tattoo(pos, wrist, d, up, centre_back=0.028, seed=3):
     return np.clip(ink * fade, 0, 1)
 
 
-def skin(pos, nrm, ao, cav, reg, paint, lm, arms):
-    """returns colour (N,3) linear, roughness (N,), detail mask (N,)"""
+def nails(pos, nrm, tips):
+    """per texel: nail mask, free-edge mask, lunula mask, cuticle mask, groove (for the height), from the
+    fingertip frames found on the mesh (tip point T, finger direction D, nail normal Nn)"""
+    nail = np.zeros(len(pos), np.float32)
+    free = np.zeros_like(nail)
+    lun = np.zeros_like(nail)
+    cut = np.zeros_like(nail)
+    groove = np.zeros_like(nail)
+    for t in tips:
+        Tp, D, Nn = (np.asarray(t[k], np.float32) for k in ("tip", "D", "N"))
+        L = np.cross(D, Nn)
+        rel = pos - Tp
+        s = rel @ D
+        l = rel @ L
+        hgt = rel @ Nn
+        near = (np.abs(l) < 0.012) & (s > -0.02) & (s < 0.004) & (hgt > -0.004)
+        if not np.any(near):
+            continue
+        hw = 0.0068 if t.get("thumb") else 0.0056
+        facing = T.sstep(0.25, 0.55, nrm @ Nn)
+        sc = -0.0125 - (0.0015 if t.get("thumb") else 0.0) + 0.0035 * (l / hw) ** 2   # rounded cuticle
+        m = T.sstep(sc - 0.0004, sc + 0.0004, s) * T.sstep(hw, hw - 0.0009, np.abs(l)) * T.sstep(0.0012, 0.0002, s)
+        m = m * facing * near
+        nail = np.maximum(nail, m)
+        free = np.maximum(free, m * T.sstep(-0.0032, -0.0022, s))
+        lun = np.maximum(lun, m * T.sstep(sc + 0.0035, sc + 0.0022, s) * T.sstep(0.65 * hw, 0.45 * hw, np.abs(l)))
+        cut = np.maximum(cut, facing * near * np.exp(-0.5 * ((s - sc + 0.0007) / 0.0006) ** 2)
+                         * T.sstep(hw + 0.001, hw - 0.001, np.abs(l)))
+        edge = np.exp(-0.5 * ((np.abs(l) - hw) / 0.00045) ** 2) * T.sstep(sc - 0.001, sc + 0.002, s) * \
+            T.sstep(0.002, -0.001, s) + np.exp(-0.5 * ((s - sc) / 0.00045) ** 2) * (np.abs(l) < hw)
+        groove = np.maximum(groove, edge * facing * near)
+    return nail, free, lun, cut, groove
+
+
+def finger_creases(pos, nrm, tips, up):
+    """skin height detail on the fingers: 2-3 fine creases over each finger joint on the back, one deeper
+    line on the palm side"""
+    h = np.zeros(len(pos), np.float32)
+    for t in tips:
+        Tp, D, Nn = (np.asarray(t[k], np.float32) for k in ("tip", "D", "N"))
+        rel = pos - Tp
+        s = rel @ D
+        lat = np.linalg.norm(rel - np.outer(s, D), axis=1)
+        on = (lat < 0.012) & (s < 0.0) & (s > -0.075)
+        if not np.any(on):
+            continue
+        dors = T.sstep(-0.1, 0.4, nrm @ Nn)
+        joints = (-0.025, -0.052) if not t.get("thumb") else (-0.030,)
+        for j in joints:
+            for k in (-1, 0, 1):
+                h -= on * dors * 0.35 * np.exp(-0.5 * ((s - j - k * 0.0013) / 0.00028) ** 2)
+            h -= on * (1 - dors) * 0.6 * np.exp(-0.5 * ((s - j + 0.002) / 0.0004) ** 2)
+    return h
+
+
+def skin(pos, nrm, ao, cav, reg, paint, lm, arms, tips=(), thk=None):
+    """returns colour (N,3) linear, roughness (N,), detail mask (N,), tattoo (N,), height (N, 0.5 = flat),
+    translucency (N,)"""
     N = len(pos)
     col = np.broadcast_to(T.rgb8(*SKIN["base"]), (N, 3)).copy()
     rough = np.full(N, 0.52, np.float32)
-    head = (reg == R["head"]) | (reg == R["ear"])
+    head = (reg == R["head"]) | (reg == R["ear"]) | (reg == R["face"])
     hand = (reg >= 4) & (reg <= 7)
     x, y, z = pos[:, 0], pos[:, 1], pos[:, 2]
     ax = np.abs(x)
@@ -160,11 +217,25 @@ def skin(pos, nrm, ao, cav, reg, paint, lm, arms):
         if not np.any(sel):
             continue
         t = (pos[sel] - wrist) @ d
-        tips = T.sstep(0.13, 0.19, t)                         # fingertips (and the curl of the fingers)
+        tipr = T.sstep(0.13, 0.19, t)                         # fingertips (and the curl of the fingers)
         knuckle = T.sstep(0.075, 0.09, t) * T.sstep(0.11, 0.095, t) * back[sel]
-        col[sel] = mixc(col[sel], SKIN["ruddy"], 0.22 * tips + 0.25 * knuckle)
+        col[sel] = mixc(col[sel], SKIN["ruddy"], 0.22 * tipr + 0.25 * knuckle)
         tattoo[sel] = chain_tattoo(pos[sel], wrist, d, up)
+        # fine dark hair on the back of the forearm and hand: too fine to draw strand by strand at this
+        # density, so a soft darkening stretched along the arm
+        rel = pos[sel] - wrist
+        along = rel @ d
+        q = np.stack([along * 0.15, rel @ up, rel @ np.cross(d, up)], 1)
+        hairy = T.sstep(-0.12, -0.08, along) * T.sstep(0.10, 0.06, along) * T.sstep(-0.2, 0.4, nrm[sel] @ up)
+        strands = np.clip(T.fbm3(q, 0.0009, 2, seed=71) * 2.2 - 1.0, 0, 1)
+        col[sel] = lerp(col[sel], np.array(SKIN["hair"], np.float32) * 3.0, hairy * (0.05 + 0.10 * strands))
     col = mixc(col, SKIN["ink"], tattoo * 0.9)
+    # nails: pink bed, whiter free edge, pale lunula, a redder cuticle line, a little grime under the edge
+    nail, free, lun, cutl, groove = nails(pos, nrm, tips) if len(tips) else (np.zeros(N, np.float32),) * 5
+    col = mixc(col, (214, 162, 152), nail * 0.85)
+    col = mixc(col, (236, 222, 206), free * 0.8)
+    col = mixc(col, (228, 200, 190), lun * 0.5)
+    col = mixc(col, (180, 100, 92), cutl * 0.35 * (1 - nail))
 
     # 4. scalp and brows from the hair paint (skin shows along the part line)
     p = np.clip(paint * 1.4, 0, 1) * (1 - np.where(head, part_line(pos), 0))
@@ -187,8 +258,26 @@ def skin(pos, nrm, ao, cav, reg, paint, lm, arms):
     rough = np.where(reg == R["ear"], 0.53, rough)
     rough = lerp(rough, 0.64, np.clip(paint, 0, 1) * 0.8)    # scalp / brows (dry hair)
     rough += 0.08 * (1 - cav) + 0.04 * (T.fbm3(pos, 0.02, 2, seed=9) - 0.5) * 2
+    rough = lerp(rough, 0.30, nail)
     detail = np.where(head, 0.6 + 0.4 * np.clip(ruddy + tz, 0, 1) - 0.4 * lip, np.where(hand, 0.7, 0.3))
-    return np.clip(col, 0, 1), np.clip(rough, 0.2, 0.9), np.clip(detail, 0, 1), tattoo
+    detail = detail * (1 - nail)
+    # height (0.5 = flat): vertical lip lines, finger-joint creases, nail plate and its grooves, a faint
+    # forehead line pair (young man: barely there)
+    height = np.full(N, 0.5, np.float32)
+    lines = (0.5 + 0.5 * np.cos(2 * math.pi * x / 0.0017 + 2.0 * T.fbm3(pos, 0.004, 2, seed=81))) ** 4
+    height -= np.where(head, lip * 0.25 * lines, 0)
+    for side, (wrist, d, up) in arms.items():
+        sel = hand & (np.sign(x) == side)
+        st = [t for t in tips if np.sign(t["tip"][0]) == side]
+        if np.any(sel) and st:
+            height[sel] += 0.5 * finger_creases(pos[sel], nrm[sel], st, up)
+    height += 0.18 * nail - 0.3 * groove
+    fl = np.where(head, front * T.sstep(eye[2] + 0.03, eye[2] + 0.04, z) * T.sstep(1.835, 1.82, z), 0)
+    height -= fl * 0.03 * (np.exp(-0.5 * ((z - (eye[2] + 0.046)) / 0.0006) ** 2)
+                           + np.exp(-0.5 * ((z - (eye[2] + 0.056)) / 0.0006) ** 2))
+    transl = np.zeros(N, np.float32) if thk is None else np.clip((1 - thk) * 1.4 - 0.1, 0, 1)
+    return (np.clip(col, 0, 1), np.clip(rough, 0.2, 0.9), np.clip(detail, 0, 1), tattoo,
+            np.clip(height, 0, 1), transl)
 
 
 # ------------------------------------------------------------------------------------------- knit
@@ -350,8 +439,7 @@ def cloth(pos, nrm, ao, cav, reg, dark, arms, joints):
         seat = T.ellipsoid_mask(p, (0, 0.12, 0.88), (0.15, 0.06, 0.08), 0.8)
         rough[tr] = 0.76 - 0.12 * np.maximum(knee, seat) - 0.04 * T.fbm3(p, 0.01, 2, seed=34)
         sheen[tr] = 0.25
-        twill = 0.5 + 0.5 * np.sin(2 * math.pi * (p[:, 2] + 0.35 * (p[:, 0] + p[:, 1])) / 0.0016)
-        height[tr] = 0.5 + 0.05 * twill
+        height[tr] = 0.5 + 0.03 * (T.fbm3(p, 0.01, 2, seed=35) - 0.5)   # the twill itself is a detail tile
     # ---- shoes: two-tone calf (dark wingtip cap / wings / heel counter / lace facing; pale vamp / quarters)
     sh = (reg == R["shoe_L"]) | (reg == R["shoe_R"]) | (reg == R["shoe_bottom"])
     if np.any(sh):

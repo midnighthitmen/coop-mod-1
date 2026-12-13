@@ -31,6 +31,8 @@ import hair as HR         # noqa: E402
 import uvs as UV          # noqa: E402
 import texlib as T        # noqa: E402
 import texgen as TG       # noqa: E402
+import tiles as TL        # noqa: E402
+import heapq              # noqa: E402
 
 OUT = S1.OUT
 SIZE = UV.SIZE
@@ -47,11 +49,12 @@ def _nrm_mat():
     return T.emit_material("__nrm", lambda nt: T.encode(nt, T.geo_socket(nt, "Normal"), 0.5, 0.5))
 
 
-def _ao_mat(name, dist, local):
+def _ao_mat(name, dist, local, inside=False):
     def b(nt):
         ao = nt.nodes.new("ShaderNodeAmbientOcclusion")
         ao.samples = 16
         ao.only_local = local
+        ao.inside = inside
         ao.inputs["Distance"].default_value = dist
         return ao.outputs["AO"]
     return T.emit_material(name, b)
@@ -81,10 +84,12 @@ def bake_set(names, objs, extra, img, hair_coll):
     H = W = SIZE
     maps = {"pos": np.zeros((H, W, 3), np.float32), "nrm": np.zeros((H, W, 3), np.float32),
             "ao": np.ones((H, W), np.float32), "cav": np.ones((H, W), np.float32),
-            "reg": np.zeros((H, W), np.float32), "x": np.zeros((H, W), np.float32)}
+            "reg": np.zeros((H, W), np.float32), "x": np.zeros((H, W), np.float32),
+            "thk": np.ones((H, W), np.float32)}
     valid = np.zeros((H, W), bool)
     mats = {"pos": _pos_mat(), "nrm": _nrm_mat(), "ao": _ao_mat("__ao", 0.10, False),
-            "cav": _ao_mat("__cav", 0.006, True), "reg": _attr_mat("__reg", "region", 0.01, 0.0)}
+            "cav": _ao_mat("__cav", 0.006, True), "reg": _attr_mat("__reg", "region", 0.01, 0.0),
+            "thk": _ao_mat("__thk", 0.03, True, inside=True)}
     sc = bpy.context.scene
     for name in names:
         ob = objs[name]
@@ -103,6 +108,9 @@ def bake_set(names, objs, extra, img, hair_coll):
         maps["ao"][cov] = a[..., 0][cov]
         a = T.bake_emit(ob, mats["cav"], img, samples=8)
         maps["cav"][cov] = a[..., 0][cov]
+        if names is UV.SKIN_SET:                    # thickness (ears, nostrils, finger webs let light through)
+            a = T.bake_emit(ob, mats["thk"], img, samples=8)
+            maps["thk"][cov] = a[..., 0][cov]
         sc.collection.children.link(hair_coll)
         if name in extra:
             kind, mat, high = extra[name]
@@ -135,8 +143,11 @@ def write_maps(prefix, valid, layers):
     for name, (arr, kind) in layers.items():
         a = T.dilate(arr, valid, UV.MARGIN_PX)
         if kind == "srgb":
-            a = T.linear_to_srgb(a)
+            a = a.copy()
+            a[..., :3] = T.linear_to_srgb(a[..., :3])
         img = T.image_from_np("%s_%s" % (prefix, name), a, data=(kind != "srgb"), float_buffer=(kind == "data16"))
+        if a.ndim == 3 and a.shape[2] == 4:
+            img.alpha_mode = "CHANNEL_PACKED"          # alpha is its own data, never premultiplied into RGB
         T.save_png(img, os.path.join(TEX, "%s_%s.png" % (prefix, name)), sixteen=(kind == "data16"))
         img.filepath = os.path.join(TEX, "%s_%s.png" % (prefix, name))
         out[name] = img
@@ -202,6 +213,203 @@ def assign(ob, m):
         p.material_index = 0
 
 
+# ------------------------------------------------------------------------------------------- normal maps
+def height_bake_material(img, distance):
+    m = bpy.data.materials.get("__nbake") or bpy.data.materials.new("__nbake")
+    nt = m.node_tree
+    for n in list(nt.nodes):
+        nt.nodes.remove(n)
+    b = nt.nodes.new("ShaderNodeBsdfPrincipled")
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    nt.links.new(b.outputs["BSDF"], out.inputs["Surface"])
+    h = nt.nodes.new("ShaderNodeTexImage")
+    h.image = img
+    h.interpolation = "Cubic"
+    bp = nt.nodes.new("ShaderNodeBump")
+    bp.inputs["Distance"].default_value = distance
+    nt.links.new(h.outputs["Color"], bp.inputs["Height"])
+    nt.links.new(bp.outputs["Normal"], b.inputs["Normal"])
+    return m
+
+
+def bake_normals(names, objs, height_img, distance, img, valid):
+    """tangent-space (MikkTSpace, OpenGL Y+) normal map of the macro height, per object, composited"""
+    mat = height_bake_material(height_img, distance)
+    out = np.zeros((SIZE, SIZE, 3), np.float32)
+    out[...] = (0.5, 0.5, 1.0)
+    for name in names:
+        a = T.bake_emit(objs[name], mat, img, samples=4, btype="NORMAL")
+        cov = (a[..., 3] > 0.5) & valid
+        out[cov] = a[..., :3][cov]
+    return out
+
+
+def height_normals(height, valid, reg, pxcm, relief):
+    """tangent-space normal map (OpenGL Y+, row 0 = V 0) straight from the height map: with MikkTSpace the
+    tangent follows +U and the bitangent +V, so the normal is the UV-space slope of the height in metres.
+    Texel size per region from the measured density; no slope is taken across an island border."""
+    s = np.full(height.shape, 1.0 / (10.0 * 100.0), np.float32)
+    for name, v in pxcm.items():
+        if name in UV.REGIONS and v > 0:
+            s[reg == UV.REGIONS[name]] = 1.0 / (v * 100.0)
+    H = height * relief
+
+    def slope(axis):
+        fwd, bwd = np.roll(H, -1, axis), np.roll(H, 1, axis)
+        vf, vb = np.roll(valid, -1, axis), np.roll(valid, 1, axis)
+        d = np.where(vf & vb, (fwd - bwd) * 0.5, np.where(vf, fwd - H, np.where(vb, H - bwd, 0.0)))
+        return np.where(valid, d, 0.0) / s
+    n = np.dstack([-slope(1), -slope(0), np.ones_like(H)])
+    n /= np.linalg.norm(n, axis=-1, keepdims=True)
+    return (n * 0.5 + 0.5).astype(np.float32)
+
+
+def loop_keys(ob):
+    """per loop: face centre + corner position, in 0.01 mm integers (order-free identity of a UV corner)"""
+    me = ob.data
+    co = np.zeros(len(me.vertices) * 3, np.float64); me.vertices.foreach_get("co", co); co = co.reshape(-1, 3)
+    lv = np.zeros(len(me.loops), np.int64); me.loops.foreach_get("vertex_index", lv)
+    fc = np.zeros(len(me.polygons) * 3, np.float64); me.polygons.foreach_get("center", fc); fc = fc.reshape(-1, 3)
+    ls = np.zeros(len(me.polygons), np.int64); me.polygons.foreach_get("loop_start", ls)
+    lt = np.zeros(len(me.polygons), np.int64); me.polygons.foreach_get("loop_total", lt)
+    face_of = np.repeat(np.arange(len(me.polygons)), lt)
+    order = np.argsort(np.repeat(ls, lt) + np.concatenate([np.arange(t) for t in lt]))
+    face_of = face_of[order]
+    return np.round(np.hstack([fc[face_of], co[lv]]) * 1e5).astype(np.int64)
+
+
+def fingertips(body, arms):
+    """the five fingertips of each hand (local maxima of distance from the wrist), each with the finger's
+    direction D (from 2.4-3.2 cm back along the surface) and the nail normal N (the up-facing side at the tip)"""
+    bm = bmesh.new()
+    bm.from_mesh(body.data)
+    bm.transform(body.matrix_world)
+    bm.normal_update()
+    tips = []
+    for sx, (j, d, up, w) in arms.items():
+        wrist = j["wrist"]
+        hv = [v for v in bm.verts if v.co.x * sx > 0.5 and (v.co - wrist).dot(d) > 0.03]
+        dist = {v: (v.co - wrist).length for v in hv}
+        cand = []
+        for v in hv:
+            ring, front = {v}, {v}
+            for _ in range(3):
+                front = {e.other_vert(a) for a in front for e in a.link_edges} - ring
+                ring |= front
+            if all(dist.get(u, 0.0) <= dist[v] for u in ring):
+                cand.append(v)
+        cand.sort(key=lambda v: -dist[v])
+        chosen = []
+        for v in cand:
+            if all((v.co - c.co).length > 0.012 for c in chosen):
+                chosen.append(v)
+        for v in chosen[:5]:
+            g = {v: 0.0}
+            pq = [(0.0, v.index, v)]
+            while pq:
+                l, _, a = heapq.heappop(pq)
+                if l > g.get(a, 1e9) or l > 0.034:
+                    continue
+                for e in a.link_edges:
+                    b = e.other_vert(a)
+                    nl = l + e.calc_length()
+                    if nl < g.get(b, 1e9):
+                        g[b] = nl
+                        heapq.heappush(pq, (nl, b.index, b))
+            ring = [u for u, l in g.items() if 0.024 < l < 0.032]
+            if not ring:
+                continue
+            c = sum((u.co for u in ring), Vector()) / len(ring)
+            D = (v.co - c).normalized()
+            acc = Vector()
+            for u, l in g.items():
+                if l < 0.014:
+                    acc += u.normal * max(0.0, u.normal.dot(up)) ** 2
+            if acc.length < 1e-6:
+                acc = up.copy()
+            N = (acc - D * acc.dot(D)).normalized()
+            tips.append({"tip": tuple(v.co), "D": tuple(D), "N": tuple(N), "thumb": bool(D.dot(d) < 0.9),
+                         "D_dot_arm": round(D.dot(d), 2)})
+    bm.free()
+    return tips
+
+
+def detail_tiles():
+    os.makedirs(TEX, exist_ok=True)
+    out = {}
+    for name, (h, n, size) in TL.make_all().items():
+        hi = T.image_from_np("detail_%s_h" % name, h, data=True, float_buffer=True)
+        ni = T.image_from_np("detail_%s_n" % name, n, data=True)
+        T.save_png(hi, os.path.join(TEX, "detail_%s_height.png" % name), sixteen=True)
+        T.save_png(ni, os.path.join(TEX, "detail_%s_normal.png" % name))
+        out[name] = (hi, ni, size)
+    return out
+
+
+def tiled(nt, img, uv_scale):
+    """image node sampled at UV * uv_scale (x, y)"""
+    tc = nt.nodes.new("ShaderNodeTexCoord")
+    mp = nt.nodes.new("ShaderNodeMapping")
+    mp.inputs["Scale"].default_value = (uv_scale[0], uv_scale[1], 1.0)
+    nt.links.new(tc.outputs["UV"], mp.inputs["Vector"])
+    n = nt.nodes.new("ShaderNodeTexImage")
+    n.image = img
+    nt.links.new(mp.outputs["Vector"], n.inputs["Vector"])
+    return n
+
+
+def add_normal_stack(m, nrm_img, bumps):
+    """baked normal map, then detail bumps on top: bumps = [(height image node output, strength socket or
+    value, distance)]"""
+    nt = m.node_tree
+    b = nt.nodes["Principled BSDF"]
+    for l in list(b.inputs["Normal"].links):
+        nt.links.remove(l)
+    nn = tex_node(nt, nrm_img, True)
+    nm = nt.nodes.new("ShaderNodeNormalMap")
+    nm.space = "TANGENT"
+    nm.uv_map = "UVMap"
+    nt.links.new(nn.outputs["Color"], nm.inputs["Color"])
+    cur = nm.outputs["Normal"]
+    for hsock, strength, dist in bumps:
+        bp = nt.nodes.new("ShaderNodeBump")
+        bp.inputs["Distance"].default_value = dist
+        if isinstance(strength, float):
+            bp.inputs["Strength"].default_value = strength
+        else:
+            nt.links.new(strength, bp.inputs["Strength"])
+        nt.links.new(hsock, bp.inputs["Height"])
+        nt.links.new(cur, bp.inputs["Normal"])
+        cur = bp.outputs["Normal"]
+    nt.links.new(cur, b.inputs["Normal"])
+
+
+def region_masks(nt, mask_img):
+    """wool / trousers / leather masks from the cloth mask's B channel (region id / 100)"""
+    n = tex_node(nt, mask_img, True)
+    n.interpolation = "Closest"
+    sp = nt.nodes.new("ShaderNodeSeparateColor")
+    nt.links.new(n.outputs["Color"], sp.inputs["Color"])
+    r = sp.outputs["Blue"]
+
+    def cmp(op, v):
+        mm = nt.nodes.new("ShaderNodeMath")
+        mm.operation = op
+        mm.inputs[1].default_value = v
+        nt.links.new(r, mm.inputs[0])
+        return mm.outputs["Value"]
+
+    def mul(a, b_):
+        mm = nt.nodes.new("ShaderNodeMath")
+        mm.operation = "MULTIPLY"
+        nt.links.new(a, mm.inputs[0])
+        nt.links.new(b_, mm.inputs[1])
+        return mm.outputs["Value"]
+    return {"wool": mul(cmp("GREATER_THAN", 0.095), cmp("LESS_THAN", 0.18)),
+            "trousers": mul(cmp("GREATER_THAN", 0.195), cmp("LESS_THAN", 0.215)),
+            "leather": mul(cmp("GREATER_THAN", 0.295), cmp("LESS_THAN", 0.325))}
+
+
 # ------------------------------------------------------------------------------------------- main
 def nose_tip(head):
     dg = bpy.context.evaluated_depsgraph_get()
@@ -226,6 +434,9 @@ def main():
     bpy.context.view_layer.update()
     lm = {k: tuple(v) for k, v in lm.items()}
     lm["nose_tip"] = tuple(nose_tip(hobs["head"]))
+    arms_v = {sx: UV.arm_frame(joints, sx) for sx in (1, -1)}
+    tips = fingertips(body, arms_v)
+    print("TIPS", len(tips), [t["D_dot_arm"] for t in tips], [t["thumb"] for t in tips])
     objs = {o.name: o for o in bpy.data.objects}
 
     # ---- 6a UVs
@@ -235,13 +446,30 @@ def main():
     if REUSE and os.path.exists(uv_cache):
         z = np.load(uv_cache)
         for n in UV.SKIN_SET + UV.CLOTH_SET:
-            objs[n].data.uv_layers.active.data.foreach_set("uv", z[n])
+            if n + "_key" not in z.files:
+                raise RuntimeError("old UV cache without loop keys: run once without --reuse-bakes")
+            # mesh element order is not stable run to run (the band tubes came back in another order):
+            # match loops by (face centre, corner position) instead of by index
+            old = {tuple(k): i for i, k in enumerate(z[n + "_key"])}
+            key = loop_keys(objs[n])
+            idx = np.array([old.get(tuple(k), -1) for k in key])
+            okeys = z[n + "_key"]
+            for i in np.nonzero(idx < 0)[0]:   # rounding flips / float noise: nearest within 0.1 mm
+                d = np.abs(okeys - key[i]).max(axis=1)
+                j = int(np.argmin(d))
+                if d[j] <= 10:
+                    idx[i] = j
+            if (idx < 0).any():
+                raise RuntimeError("UV cache does not fit %s (%d loops unmatched): run without --reuse-bakes"
+                                   % (n, int((idx < 0).sum())))
+            objs[n].data.uv_layers.active.data.foreach_set("uv", z[n].reshape(-1, 2)[idx].ravel())
     else:
         store = {}
         for n in UV.SKIN_SET + UV.CLOTH_SET:
             a = np.zeros(len(objs[n].data.loops) * 2, np.float32)
             objs[n].data.uv_layers.active.data.foreach_get("uv", a)
             store[n] = a
+            store[n + "_key"] = loop_keys(objs[n])
         np.savez_compressed(uv_cache, **store)
     print("UV", json.dumps({k: rep[k] for k in ("skin", "cloth", "z_crotch")}, default=str)[:2000])
     for key, names in (("skin", UV.SKIN_SET), ("cloth", UV.CLOTH_SET)):
@@ -278,8 +506,9 @@ def main():
     # ---- 6c textures from rules
     S = bk["skin"]
     v = S["valid"]
-    col, rough, detail, tattoo = TG.skin(S["pos"][v], S["nrm"][v], S["ao"][v], S["cav"][v], S["reg"][v].astype(int),
-                                         S["x"][v], lm, arms_np)
+    col, rough, detail, tattoo, sheight, transl = TG.skin(
+        S["pos"][v], S["nrm"][v], S["ao"][v], S["cav"][v], S["reg"][v].astype(int), S["x"][v], lm, arms_np,
+        tips=tips, thk=S["thk"][v] if "thk" in S else None)
     H = W = SIZE
     full = lambda a, ch: (np.zeros((H, W, ch), np.float32) if ch > 1 else np.zeros((H, W), np.float32))  # noqa: E731
 
@@ -288,8 +517,13 @@ def main():
         o[v] = a
         return o
     mask = np.dstack([put(S["ao"][v]), put(rough), put(S["cav"][v]), put(detail)])
-    skin_imgs = write_maps("jack_skin", v, {"col": (put(col), "srgb"), "rough": (put(rough), "data"),
-                                            "mask": (mask, "data"), "tattoo": (put(tattoo), "data")})
+    sh_full = put(sheight)
+    sh_full[~v] = 0.5
+    skin_imgs = write_maps("jack_skin", v, {"col": (np.dstack([put(col), put(transl)]), "srgb"),
+                                            "rough": (put(rough), "data"), "mask": (mask, "data"),
+                                            "tattoo": (put(tattoo), "data"), "height": (sh_full, "data16"),
+                                            "transl": (put(transl), "data")})
+    skin_valid = v
     C = bk["cloth"]
     v = C["valid"]
     col, rough, height, sheen = TG.cloth(C["pos"][v], C["nrm"][v], C["ao"][v], C["cav"][v], C["reg"][v].astype(int),
@@ -298,10 +532,43 @@ def main():
     cloth_imgs = write_maps("jack_cloth", v, {"col": (put(col), "srgb"), "rough": (put(rough), "data"),
                                               "height": (put(height), "data16"), "sheen": (put(sheen), "data"),
                                               "mask": (mask, "data")})
+    cloth_valid = v
     print("TEXTURES done %.0fs" % (time.time() - t_start))
+
+    # ---- normal maps from the macro height (the shipped normal maps)
+    nmaps = {}
+    for key, hfull, val, relief in (("skin", sh_full, skin_valid, 0.0006), ("cloth", None, cloth_valid, 0.004)):
+        B_ = bk[key]
+        if hfull is None:
+            hfull = np.full((SIZE, SIZE), 0.5, np.float32)
+            hfull[val] = height
+        nm = height_normals(hfull, val, B_["reg"], rep[key]["px_per_cm"], relief)
+        nmaps[key] = write_maps("jack_" + key, val, {"normal": (nm, "data")})["normal"]
+    tl = detail_tiles()
+    cm_uv = {"skin": SIZE / rep["skin"]["px_per_cm"]["face"], "cloth": SIZE / rep["cloth"]["px_per_cm"]["sw_front"]}
+    tiling = {name: [round(cm_uv["cloth" if name != "pores" else "skin"] / sz[0], 2),
+                     round(cm_uv["cloth" if name != "pores" else "skin"] / sz[1], 2)]
+              for name, (_, _, sz) in tl.items()}
+    print("NORMALS done %.0fs tiling %s" % (time.time() - t_start, tiling))
 
     # ---- 6d preview materials
     sm, cm = skin_material(skin_imgs), cloth_material(cloth_imgs)
+    nts = sm.node_tree
+    pores = tiled(nts, tl["pores"][0], tiling["pores"])
+    dm = tex_node(nts, skin_imgs["mask"], True)
+    dsep = nts.nodes.new("ShaderNodeSeparateColor")
+    nts.links.new(dm.outputs["Color"], dsep.inputs["Color"])
+    dmul = nts.nodes.new("ShaderNodeMath")
+    dmul.operation = "MULTIPLY"
+    dmul.inputs[1].default_value = 0.6
+    nts.links.new(dm.outputs["Alpha"], dmul.inputs[0])
+    add_normal_stack(sm, nmaps["skin"], [(pores.outputs["Color"], dmul.outputs["Value"], 0.00008)])
+    ntc = cm.node_tree
+    rm = region_masks(ntc, cloth_imgs["mask"])
+    add_normal_stack(cm, nmaps["cloth"], [
+        (tiled(ntc, tl["knit"][0], tiling["knit"]).outputs["Color"], rm["wool"], 0.0008),
+        (tiled(ntc, tl["twill"][0], tiling["twill"]).outputs["Color"], rm["trousers"], 0.00025),
+        (tiled(ntc, tl["leather"][0], tiling["leather"]).outputs["Color"], rm["leather"], 0.00008)])
     for n in UV.SKIN_SET:
         assign(objs[n], sm)
     for n in UV.CLOTH_SET:
@@ -359,6 +626,7 @@ def main():
         "wrist_L_inner": ((wl[0] - 0.02, wl[1], wl[2] + 0.0), 20, -55, 0.40),
         "wrist_L_top": ((wl[0] - 0.02, wl[1], wl[2] + 0.01), 10, 60, 0.40),
         "hand_R": ((wr[0] - 0.05, wr[1], wr[2]), -20, 35, 0.50),
+        "fingers_R": ((wr[0] - 0.13, wr[1] - 0.01, wr[2] - 0.05), -35, 45, 0.30),
         "sweater_front": ((0.0, -0.15, 1.30), 0, 5, 0.85),
         "sweater_q34": ((0.05, -0.10, 1.32), 35, 10, 1.0),
         "sleeve_L": ((0.50, -0.02, 1.36), 20, 25, 0.8),
@@ -375,6 +643,8 @@ def main():
     data["subjects"]["current"]["label"] = "NEW JACK v%03d" % n
     data["uv"] = {k: rep[k] for k in ("skin", "cloth")}
     data["landmarks"] = lm
+    data["fingertips"] = tips
+    data["detail_tiling"] = tiling
     with open(os.path.join(OUT, "stage6.json"), "w") as f:
         json.dump(data, f, indent=1, default=lambda o: list(o))
     bpy.ops.wm.save_as_mainfile(filepath=os.path.join(OUT, "jack_v%03d.blend" % n))

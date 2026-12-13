@@ -245,7 +245,7 @@ def _target(m, img):
     nt.nodes.active = n
 
 
-def bake_emit(obj, mat, img, high=None, extrusion=0.002, ray=0.004, samples=1):
+def bake_emit(obj, mat, img, high=None, extrusion=0.002, ray=0.004, samples=1, btype="EMIT"):
     """bake material `mat` (on obj, or on `high` for selected-to-active) into img, margin 0. Returns coverage."""
     sc = bpy.context.scene
     sc.cycles.samples = samples
@@ -276,7 +276,9 @@ def bake_emit(obj, mat, img, high=None, extrusion=0.002, ray=0.004, samples=1):
         high.select_set(True)
     obj.select_set(True)
     bpy.context.view_layer.objects.active = obj
-    kw = dict(type="EMIT", margin=0, use_clear=False)
+    kw = dict(type=btype, margin=0, use_clear=False)
+    if btype == "NORMAL":
+        kw.update(normal_space="TANGENT", normal_r="POS_X", normal_g="POS_Y", normal_b="POS_Z")
     if high is not None:
         kw.update(use_selected_to_active=True, cage_extrusion=extrusion, max_ray_distance=ray)
     bpy.ops.object.bake(**kw)
