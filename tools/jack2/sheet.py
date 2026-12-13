@@ -17,7 +17,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageFilter
 
 STAGE = os.path.abspath(sys.argv[1])
 REFS = os.path.abspath(sys.argv[2]) if len(sys.argv) > 2 else os.path.join(STAGE, "..", "..", "jack_refs")
-JS = [f for f in ("stage3.json", "stage2.json", "stage1.json") if os.path.exists(os.path.join(STAGE, f))][0]
+JS = [f for f in ("stage4.json", "stage3.json", "stage2.json", "stage1.json") if os.path.exists(os.path.join(STAGE, f))][0]
 D = json.load(open(os.path.join(STAGE, JS)))
 CUR = D["subjects"]["current"].get("label", "CURRENT")
 CAM = D["camera"]
@@ -153,6 +153,30 @@ def main():
     sheet.save(out)
     print("sheet:", out)
     print("shape match:", {k: round(v, 3) for k, v in ious.items()})
+
+    # stage 4+: colour views beside the full-body reference, and the fold review close-ups
+    if "col_front" in C["files"]:
+        cols = [label(load(C["files"]["col_" + v]), "%s  colour %s" % (CUR, v), (150, 190, 255))
+                for v in ("front", "q34", "side", "back")]
+        fp = os.path.join(REFS, "located_via_wiki/Jack_1.jpg")
+        if os.path.exists(fp):
+            r = Image.open(fp).convert("RGB")
+            r.thumbnail((RX, RY))
+            cols.append(label(r, "reference (BaS model render)", (255, 220, 120)))
+        folds = sorted(k for k in C["files"] if k.startswith("fold_"))
+        TS = 450
+        per_row = 8
+        nrows = (len(folds) + per_row - 1) // per_row
+        W = max(RX * len(cols), TS * per_row)
+        page = Image.new("RGB", (W, RY + TS * nrows), (18, 18, 20))
+        for i, im in enumerate(cols):
+            page.paste(im, (i * RX, 0))
+        for i, k in enumerate(folds):
+            im = load(C["files"][k]).resize((TS, TS))
+            page.paste(label(im, k[5:].replace("_", " ")), ((i % per_row) * TS, RY + (i // per_row) * TS))
+        out = next_name("folds")
+        page.save(out)
+        print("folds:", out)
 
     # reference board: official pictures (never published) beside the target
     picks = ["located_via_wiki/Jack_1.jpg", "located_via_wiki/Jack_Ryan_Portrait.png", "located_via_wiki/Jack_Hands.jpg",
