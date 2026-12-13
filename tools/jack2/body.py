@@ -125,9 +125,9 @@ TORSO = [
     (1.490, 0.206, 0.114, 0.120, 2.8, 0.00),    # 9 arm hole row 2
     (1.540, 0.198, 0.090, 0.106, 2.8, 0.008),   # 10 arm hole row 3 (top of shoulders, squarer)
     (1.574, 0.104, 0.068, 0.082, 2.3, 0.014),   # 11 base of neck (trapezius)
-    (1.600, 0.070, 0.064, 0.068, 2.1, 0.012),   # 12 neck
-    (1.632, 0.065, 0.062, 0.066, 2.1, 0.010),   # 13 neck
-    (1.660, 0.063, 0.060, 0.064, 2.1, 0.008),   # 14 top (the head joins here in stage 3)
+    (1.600, 0.058, 0.052, 0.052, 2.1, 0.012),   # 12 neck (the head's own neck covers it from here up)
+    (1.632, 0.054, 0.048, 0.048, 2.1, 0.010),   # 13 neck
+    (1.660, 0.050, 0.045, 0.045, 2.1, 0.008),   # 14 top (inside the head's neck, stage 3)
 ]
 ARM_ROW0 = 7
 

@@ -17,7 +17,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageFilter
 
 STAGE = os.path.abspath(sys.argv[1])
 REFS = os.path.abspath(sys.argv[2]) if len(sys.argv) > 2 else os.path.join(STAGE, "..", "..", "jack_refs")
-JS = [f for f in ("stage2.json", "stage1.json") if os.path.exists(os.path.join(STAGE, f))][0]
+JS = [f for f in ("stage3.json", "stage2.json", "stage1.json") if os.path.exists(os.path.join(STAGE, f))][0]
 D = json.load(open(os.path.join(STAGE, JS)))
 CUR = D["subjects"]["current"].get("label", "CURRENT")
 CAM = D["camera"]

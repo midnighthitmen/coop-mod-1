@@ -28,10 +28,8 @@ def next_blend():
     return n
 
 
-def main():
-    bpy.ops.wm.read_factory_settings(use_empty=True)
-    tc, tj = S1.build_target()
-    c = S1.collection("body")
+def make_body(c):
+    """cage + smoothed body in collection c; returns cage, body, joints"""
     bm = bmesh.new()
     joints = B.build(bm)
     cage_me = bpy.data.meshes.new("jack_body_cage")
@@ -50,6 +48,15 @@ def main():
     c.objects.link(body)
     cage.modifiers.remove(sub)
     cage.hide_render = True
+    return cage, body, joints
+
+
+def main():
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    tc, tj = S1.build_target()
+    c = S1.collection("body")
+    cage, body, joints = make_body(c)
+    cage_me, body_me = cage.data, body.data
     # wireframe of the level-1 mesh (what the game mesh will roughly be), for topology review
     wc = S1.collection("wire")
     sub = cage.modifiers.new("Smooth1", "SUBSURF")
@@ -126,4 +133,5 @@ def main():
     print("STAGE2 OK v%03d cage %d faces, body %d faces, open edges %d" % (n, n_cage, n_body, open_edges))
 
 
-main()
+if __name__ == "__main__" and os.path.basename(sys.argv[sys.argv.index("--python") + 1] if "--python" in sys.argv else "") == "stage2.py":
+    main()
