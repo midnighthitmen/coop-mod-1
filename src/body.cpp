@@ -66,6 +66,15 @@ static float kTiny = 0.05f;
 static float kSole = 1.5f;   // the sole of the foot is a little below the toe bone   // dev: !upperanim tiny N
 static const float kOurSole = -85.0f;   // our model's soles (tools/jack2/stage8.py: actor centre 85 units above them)
 static bool s_devFeet = true;           // dev: !upperanim feet 0 = no pelvis scaling / foot IK
+// Posture (docs/art/04_rigging_animation.md 7.6.3): splicers stoop; Jack stands straighter. Degrees of back tilt
+// per spine bone (3 bones), the neck keeping its own direction so the arms still aim where the stand-in's do, and
+// a small head lift when nothing is aimed.            dev: !upperanim posture N, !upperanim headup N
+static float s_posture = 2.0f, s_headUp = 3.0f;
+// The left hand on two-handed guns: where it holds the front of the gun, from the right wrist, in units along the
+// barrel / up / to his left.   dev: !upperanim support 0|1, !upperanim grip F U L
+static bool s_devSupport = true;
+static float s_grip[3] = { 22.0f, -2.0f, 3.0f };
+static float s_devFog = 1.0f;           // dev: !upperanim fog N (strength; 0 = no fog on our model)
 static void SetTiny(void* a, bool tiny) {
     static void* fn = ScriptFindFunction(EngineFindClass("Engine", "Actor"), "SetDrawScale");
     ScriptParams p(fn); p.set<float>("NewScale", tiny ? kTiny : 1.0f);
@@ -170,6 +179,8 @@ struct Tracked {
     Upper upper;
     std::vector<int> map;          // our bone -> stand-in bone (in Rest order), -1 if it has none
     bool mapped = false, hidden = false;
+    float pitchS = 0, pitchV = 0, supportW = 0;   // smoothed look angle (and its speed); left-hand grip weight
+    DWORD poseMs = 0;
     std::vector<GhostBoneName> names; std::vector<int> parents;   // stick-figure test
 };
 static std::map<void*, Tracked> s_bodies;
@@ -181,6 +192,7 @@ static Tracked s_testBody;
 // their own pistol and wrench, made for their "Pistol" and "MeleePipe" spots; the other guns use the player's model
 // on the pistol spot (they all have a pistol grip). Only names from this list are ever looked up.
 struct WeaponLook { const char* cls; const char* model; bool skeletal; const char* socket; const char* fallback; int flip = 0; };   // flip: 1 = half turn about the spot's Y axis, 2 = about its Z axis
+static bool TwoHanded(const std::string& cls) { return cls != "Wrench" && cls != "Pistol" && !cls.empty(); }
 static const WeaponLook kLooks[] = {
     { "Wrench",          "WP_AI_Wrench.WP_AI_Wrench",                         false, "MeleePipe", "WP_Wrench.WP_WrenchMesh" },
     { "Pistol",          "WP_AI_Pistol.WP_AI_Pistol",                         false, "Pistol",    nullptr },
@@ -316,6 +328,16 @@ void BodyDevUpperAnim(const char* arg) {
     if (!strcmp(slot, "flip")) s_devFlip = atoi(name);
     if (!strcmp(slot, "tiny")) { kTiny = (float)atof(name); s_devRetiny = true; }
     if (!strcmp(slot, "feet")) s_devFeet = atoi(name) != 0;
+    if (!strcmp(slot, "posture")) s_posture = (float)atof(name);
+    if (!strcmp(slot, "headup")) s_headUp = (float)atof(name);
+    if (!strcmp(slot, "support")) s_devSupport = atoi(name) != 0;
+    if (!strcmp(slot, "fog")) s_devFog = (float)atof(name);
+    if (!strcmp(slot, "far")) RenderDevFar(atoi(name));
+    if (!strcmp(slot, "grip")) {
+        float f, up, l;
+        if (sscanf(arg, "%*s %f %f %f", &f, &up, &l) == 3) { s_grip[0] = f; s_grip[1] = up; s_grip[2] = l; }
+        Log("Body: dev left-hand grip %.1f along, %.1f up, %.1f left", s_grip[0], s_grip[1], s_grip[2]);
+    }
     ++s_devGen;
     Log("Body: dev upper anim %s = '%s'", slot, name);
 }
@@ -464,22 +486,11 @@ static M3 Blend(const M3& a, const M3& b, float w) {   // a -> b
     if (d < 0) { q = { -q.w, -q.x, -q.y, -q.z }; }
     return FromQ({ p.w + (q.w - p.w) * w, p.x + (q.x - p.x) * w, p.y + (q.y - p.y) * w, p.z + (q.z - p.z) * w });
 }
-// Turn by angle a (radians, + = up) about the body's sideways axis: forward tips towards up.
-static M3 PitchRot(RVec f, float a) {
-    RVec u{ 0, 0, 1 }; float c = cosf(a), s = sinf(a);
-    auto rot = [&](RVec v) {
-        float vf = v.x * f.x + v.y * f.y + v.z * f.z, vu = v.z;
-        RVec rest{ v.x - vf * f.x - vu * u.x, v.y - vf * f.y - vu * u.y, v.z - vf * f.z - vu * u.z };
-        float nf = vf * c - vu * s, nu = vf * s + vu * c;
-        return RVec{ rest.x + nf * f.x + nu * u.x, rest.y + nf * f.y + nu * u.y, rest.z + nf * f.z + nu * u.z };
-    };
-    M3 m; m.c[0] = rot({ 1, 0, 0 }); m.c[1] = rot({ 0, 1, 0 }); m.c[2] = rot({ 0, 0, 1 }); return m;
-}
-
 // Which of our bones the upper-body animation drives (Spine1 and everything above it), and how much of the
 // look-up/down angle each one takes: with a weapon the arms aim with the full angle (spine 30 %, 60 %, then 100 %
 // from the neck on); without one only the neck and head turn.
-struct BoneShares { bool ready = false; std::vector<bool> upper; std::vector<float> aim, look; int hand = -1, pelvis = -1, thigh[2] = { -1, -1 }, calf[2] = { -1, -1 }, foot[2] = { -1, -1 }; };
+struct BoneShares { bool ready = false; std::vector<bool> upper; std::vector<float> aim, look; int hand = -1, pelvis = -1, thigh[2] = { -1, -1 }, calf[2] = { -1, -1 }, foot[2] = { -1, -1 };
+                    int spine[3] = { -1, -1, -1 }, neck = -1, head = -1, lArm = -1, lFore = -1, lHand = -1; };
 static BoneShares s_shares;
 static void MakeShares() {
     if (s_shares.ready) return;
@@ -489,6 +500,9 @@ static void MakeShares() {
     int sp1 = find("Bip01_Spine1"), sp2 = find("Bip01_Spine2"), neck = find("bip01_neck"), head = find("bip01_head");
     s_shares.hand = find("Bip01_R_Hand");
     s_shares.pelvis = find("Bip01_Pelvis");
+    s_shares.spine[0] = find("Bip01_Spine"); s_shares.spine[1] = sp1; s_shares.spine[2] = sp2;
+    s_shares.neck = neck; s_shares.head = head;
+    s_shares.lArm = find("Bip01_L_UpperArm"); s_shares.lFore = find("Bip01_L_Forearm"); s_shares.lHand = find("Bip01_L_Hand");
     const char* sides[2] = { "L", "R" };
     for (int k = 0; k < 2; ++k) {
         char b[32];
@@ -544,6 +558,15 @@ static bool Pose(Tracked& t, RBody& out) {
     float pitch = (float)(int16_t)u.pitch * kToRad;
     if (pitch > 1.3f) pitch = 1.3f;
     if (pitch < -1.3f) pitch = -1.3f;
+    // the look angle comes over the network in steps: a critically damped spring (half-life 60 ms) smooths it
+    DWORD nowMs = GetTickCount();
+    float dt = t.poseMs ? (nowMs - t.poseMs) / 1000.0f : 1.0f; t.poseMs = nowMs;
+    if (dt > 0.25f) { t.pitchS = pitch; t.pitchV = 0; }
+    else if (dt > 0) {
+        const float y = 1.386f / 0.06f; float j0 = t.pitchS - pitch, j1 = t.pitchV + j0 * y, e = expf(-y * dt);
+        t.pitchS = e * (j0 + j1 * dt) + pitch; t.pitchV = e * (t.pitchV - j1 * y * dt);
+    }
+    pitch = t.pitchS;
     std::vector<M3> delta(nb); std::vector<RVec> pos(nb); std::vector<bool> have(nb, false);
     for (int i = 0; i < nb; ++i) {
         int k = t.map[i];
@@ -577,6 +600,11 @@ static bool Pose(Tracked& t, RBody& out) {
             if (share > 0 && pitch != 0) delta[i] = MulM(PitchRot(ra.c[0], pitch * share), delta[i]);
         } else delta[i] = p >= 0 ? delta[p] : I;
     }
+    // 1b. posture: each spine bone tips back a little in its own (rest) frame and its children follow; the neck keeps
+    //     its direction (so the shoulders, arms and the look stay as aimed), the head lifts a little when not aiming
+    if (s_posture != 0 || s_headUp != 0)
+        RigPosture(s_model.parents, delta, s_shares.spine, s_shares.neck, s_shares.head, PitchRot(ra.c[0], s_posture * kToRad),
+                   PitchRot(ra.c[0], s_headUp * kToRad * (1 - u.weight)));
     // 2. the pelvis goes where the stand-in's is, its height above the floor scaled to our legs (the splicer's are
     //    longer); then the feet are put back on the stand-in's footprints by bending our knees (two-bone IK)
     int pel = s_shares.pelvis;
@@ -598,19 +626,9 @@ static bool Pose(Tracked& t, RBody& out) {
         }
         RigPositions(s_model.parents, bindW, delta, pos);
     }
-    RigVirtual(s_model.rules, bindW, delta, pos);
-    // 3. skin matrices: model-space vertex -> world.  v' = delta * (ra * v + loc - bindW) + pos
-    out.skin.resize(nb * 12);
-    for (int i = 0; i < nb; ++i) {
-        M3 r = MulM(delta[i], ra);
-        RVec tr = Add(Mul(delta[i], Sub(loc, bindW[i])), pos[i]);
-        float* m = &out.skin[i * 12];
-        m[0] = r.c[0].x; m[1] = r.c[1].x; m[2] = r.c[2].x; m[3] = tr.x;
-        m[4] = r.c[0].y; m[5] = r.c[1].y; m[6] = r.c[2].y; m[7] = tr.y;
-        m[8] = r.c[0].z; m[9] = r.c[1].z; m[10] = r.c[2].z; m[11] = tr.z;
-    }
-    // The weapon keeps the place it has in the hand of the stand-in whose arm we follow: in the hand's own frame.
+    // 3. the weapon keeps the place it has in the hand of the stand-in whose arm we follow: in the hand's own frame
     int hi = s_shares.hand, kh = hi >= 0 ? t.map[hi] : -1;
+    bool placed = false; RVec gx{}, gy{}, gz{};   // the weapon's axes as placed (after the model's own half turn)
     if (t.held.actor && kh >= 0 && t.held.socket.index > 0) {
         void* src = useUpper && u.weight > 0.5f ? u.actor : t.actor;
         float h[12], g[12];
@@ -621,6 +639,7 @@ static bool Pose(Tracked& t, RBody& out) {
             M3 F = MulM(delta[hi], MulM(ra, rest.rot[kh]));   // our hand, turned like the stand-in's
             M3 W = MulM(F, S);
             PlaceHeldAt(t, Add(pos[hi], Mul(F, o)), W.c[0], W.c[1], W.c[2]);
+            placed = true; gx = W.c[0]; gy = W.c[1]; gz = W.c[2];
             static DWORD lastLog = 0;
             if (s_devBoneLog && GetTickCount() - lastLog > 1000) {
                 lastLog = GetTickCount();
@@ -630,7 +649,90 @@ static bool Pose(Tracked& t, RBody& out) {
             }
         }
     }
+    // 4. the left hand on the front of a two-handed gun while it is aimed or fired (not while reloading or casting,
+    //    the left hand does those): two-bone IK on our left arm, the elbow bending the way it does now
+    {
+        bool busy = u.oneShotEnd && GetTickCount() < u.oneShotEnd;
+        bool want = s_devSupport && placed && useUpper && u.kind == "gun" && !busy && TwoHanded(t.held.mesh);
+        float rate = dt < 0.25f ? dt * 8 : 1;
+        t.supportW += ((want ? 1.0f : 0.0f) - t.supportW) * (rate > 1 ? 1 : rate);
+        int ua = s_shares.lArm, fa = s_shares.lFore, ha = s_shares.lHand;
+        float w = t.supportW * u.weight;
+        if (w > 0.01f && ua >= 0 && fa >= 0 && ha >= 0 && hi >= 0) {
+            // the barrel = the weapon axis closest to where he aims; up = the closest of the others to world up
+            M3 aim = PitchRot(ra.c[0], pitch);
+            RVec fwdAim = Mul(aim, ra.c[0]), upAim = Mul(aim, RVec{ 0, 0, 1 });
+            RVec ax[3] = { gx, gy, gz }; int bf = 0; float df = 0;
+            for (int k = 0; k < 3; ++k) { float d = Dot(ax[k], fwdAim); if (fabsf(d) > fabsf(df)) { df = d; bf = k; } }
+            RVec fwd = df < 0 ? Scale(ax[bf], -1) : ax[bf];
+            int bu = -1; float du = 0;
+            for (int k = 0; k < 3; ++k) { if (k == bf) continue; float d = Dot(ax[k], upAim); if (bu < 0 || fabsf(d) > fabsf(du)) { du = d; bu = k; } }
+            RVec up = du < 0 ? Scale(ax[bu], -1) : ax[bu];
+            RVec left = Cross(fwd, up);
+            RVec goal = Add(pos[hi], Add(Scale(fwd, s_grip[0]), Add(Scale(up, s_grip[1]), Scale(left, s_grip[2]))));
+            RVec target = Add(pos[ha], Scale(Sub(goal, pos[ha]), w));
+            M3 dU = delta[ua], dF = delta[fa];
+            float miss = RigTwoBone(pos[ua], pos[fa], pos[ha], target, Scale(ra.c[2], -1), dU, dF);
+            RigTurnBelow(s_model.parents, delta, ha, MulM(dF, T(delta[fa])));   // the hand keeps its angle to the forearm
+            delta[ua] = dU; delta[fa] = dF;
+            RigPositions(s_model.parents, bindW, delta, pos);
+            static DWORD lastLog = 0;
+            if (s_devBoneLog && GetTickCount() - lastLog > 1000) {
+                lastLog = GetTickCount();
+                Log("Body: dev left hand on %s: weight %.2f, out of reach by %.1f, barrel axis %d up axis %d", t.held.mesh.c_str(), w, miss, bf, bu);
+            }
+        }
+    }
+    RigVirtual(s_model.rules, bindW, delta, pos);
+    // 5. skin matrices: model-space vertex -> world.  v' = delta * (ra * v + loc - bindW) + pos
+    out.skin.resize(nb * 12);
+    for (int i = 0; i < nb; ++i) {
+        M3 r = MulM(delta[i], ra);
+        RVec tr = Add(Mul(delta[i], Sub(loc, bindW[i])), pos[i]);
+        float* m = &out.skin[i * 12];
+        m[0] = r.c[0].x; m[1] = r.c[1].x; m[2] = r.c[2].x; m[3] = tr.x;
+        m[4] = r.c[0].y; m[5] = r.c[1].y; m[6] = r.c[2].y; m[7] = tr.y;
+        m[8] = r.c[0].z; m[9] = r.c[1].z; m[10] = r.c[2].z; m[11] = tr.z;
+    }
     return true;
+}
+
+// The game's distance fog where this player is (ZoneInfo / PhysicsVolume: DistanceFogColor, -Start, -End): the head's
+// volume when it has fog of its own, else the zone. Numbers only; logged when they change.
+static void ReadFog(RCamera& c) {
+    c.fogMax = 0;
+    if (s_devFog <= 0) return;
+    void* pawn = LocalPawnObject();
+    if (!pawn) return;
+    static void* zoneCls = EngineFindClass("Engine", "ZoneInfo");
+    static void* volCls = EngineFindClass("Engine", "PhysicsVolume");
+    static int regionOff = EnginePropertyOffset(ActorClass(), "Region");
+    static int headOff = EnginePropertyOffset(EngineFindClass("Engine", "Pawn"), "HeadVolume");
+    static BoolProp zOn = EngineBoolProperty(zoneCls, "bDistanceFog"), vOn = EngineBoolProperty(volCls, "bDistanceFog");
+    static int zCol = EnginePropertyOffset(zoneCls, "DistanceFogColor"), zStart = EnginePropertyOffset(zoneCls, "DistanceFogStart"),
+               zEnd = EnginePropertyOffset(zoneCls, "DistanceFogEnd"), zMax = EnginePropertyOffset(zoneCls, "MaxFogContribution");
+    static int vCol = EnginePropertyOffset(volCls, "DistanceFogColor"), vStart = EnginePropertyOffset(volCls, "DistanceFogStart"),
+               vEnd = EnginePropertyOffset(volCls, "DistanceFogEnd");
+    void* obj = nullptr; int col = -1, st = -1, en = -1; float mx = 1; const char* from = "";
+    void* vol = headOff > 0 ? Rd<void*>(pawn, headOff) : nullptr;
+    if (vol && volCls && EngineIsA(vol, volCls) && vCol > 0 && vStart > 0 && vEnd > 0 && EngineReadBool(vol, vOn)) { obj = vol; col = vCol; st = vStart; en = vEnd; from = "volume"; }
+    else {
+        void* zone = regionOff > 0 ? Rd<void*>(pawn, regionOff) : nullptr;   // PointRegion.Zone is its first member
+        if (zone && zoneCls && EngineIsA(zone, zoneCls) && zCol > 0 && zStart > 0 && zEnd > 0 && EngineReadBool(zone, zOn)) {
+            obj = zone; col = zCol; st = zStart; en = zEnd; from = "zone";
+            if (zMax > 0) { float m = Rd<float>(zone, zMax); mx = m > 0.001f && m <= 1 ? m : 1; }
+        }
+    }
+    static std::string last;
+    if (!obj) { if (last != "none") { last = "none"; Log("Body: fog here: none"); } return; }
+    uint8_t bgra[4]; EngineRead((uintptr_t)obj + col, bgra, 4);
+    float a = Rd<float>(obj, st), b = Rd<float>(obj, en);
+    if (!(b > a + 1) || !(a >= 0) || b > 1e7f) return;
+    auto lin = [](uint8_t v) { return powf(v / 255.0f, 2.2f); };
+    c.fogColour[0] = lin(bgra[2]); c.fogColour[1] = lin(bgra[1]); c.fogColour[2] = lin(bgra[0]);
+    c.fogStart = a; c.fogEnd = b; c.fogMax = mx * (s_devFog > 1 ? 1 : s_devFog);
+    char k[160]; snprintf(k, sizeof(k), "%s colour %d %d %d, from %.0f to %.0f units, up to %.2f", from, bgra[2], bgra[1], bgra[0], a, b, mx);
+    if (last != k) { last = k; Log("Body: fog here: %s", k); }
 }
 
 // PlayerCalcView(out ViewActor, out CameraLocation, out CameraRotation): the engine asks the player controller where
@@ -666,6 +768,7 @@ void BodyAfterProcessEvent(void* obj, void* func, void* parms) {
     c.lock = settings ? EngineReadBool(settings, lockProp) : true;
     float fa = fovOff > 0 ? Rd<float>(obj, fovOff) : 0, def = defOff > 0 ? Rd<float>(obj, defOff) : 0;
     c.zoom = (fa > 1 && fa < 170 && def > 1 && def < 170) ? tanf(fa * 0.00872665f) / tanf(def * 0.00872665f) : 1.0f;
+    ReadFog(c);
     s_cam = c;
     if (!s_modelTried) { s_modelTried = true; s_model = RenderModelInfo(); }
     std::vector<RBody> bodies;

@@ -423,6 +423,8 @@ static std::mutex s_modelMx;
 static bool s_modelLoaded = false;
 static ID3D11Texture2D* s_env = nullptr; static ID3D11ShaderResourceView* s_envSrv = nullptr;
 static bool s_skinFailed = false;
+static int s_devFar = -1;
+void RenderDevFar(int mode) { s_devFar = mode < -1 || mode > 1 ? -1 : mode; Log("Render: dev far model %d", s_devFar); }
 constexpr int kEnvSize = 512;
 
 static void LoadModel() {
@@ -469,8 +471,13 @@ static void DrawSkinned(const RCamera& cam, const std::vector<RBody>& bodies) {
     for (int k = 0; k < 3; ++k) { v.camRight[k] = v.vp[0][k] * sx; v.camUp[k] = v.vp[1][k] * sy; v.camFwd[k] = v.vp[3][k] * sf; }
     v.envStrength = 2.6f;   // how strongly the surroundings light the body
     v.floor = 0.004f;       // a tiny floor so it never turns pure black
+    memcpy(v.fogColour, cam.fogColour, 12); v.fogStart = cam.fogStart; v.fogEnd = cam.fogEnd; v.fogMax = cam.fogMax;
     for (auto& b : bodies) {
         if ((int)b.skin.size() != nb * 12) continue;
+        // small on screen (under ~260 pixels tall) -> the lighter far model
+        float bx = b.skin[3] - cam.loc.x, by = b.skin[7] - cam.loc.y, bz = b.skin[11] - cam.loc.z;
+        float dist = sqrtf(bx * bx + by * by + bz * bz), tall = dist > 1 ? 171.0f / (sy * dist) * s_sceneH * 0.5f : 1e6f;
+        bool farModel = s_devFar >= 0 ? s_devFar == 1 : tall < 260.0f;
         // where the body is on screen -> copy the picture around it (before we draw it) for its lighting
         float wx = b.skin[3], wy = b.skin[7], wz = b.skin[11];
         float cx = v.vp[0][0] * wx + v.vp[0][1] * wy + v.vp[0][2] * wz + v.vp[0][3];
@@ -487,7 +494,7 @@ static void DrawSkinned(const RCamera& cam, const std::vector<RBody>& bodies) {
             s_ctx->CopySubresourceRegion(s_env, 0, 0, 0, 0, sceneRes, 0, &box);
             s_ctx->GenerateMips(s_envSrv);
         }
-        JackDraw(s_ctx, v, b.skin.data(), s_envSrv, s_sceneRtvRef, s_sceneDsvRef, s_sceneW, s_sceneH);
+        JackDraw(s_ctx, v, b.skin.data(), s_envSrv, s_sceneRtvRef, s_sceneDsvRef, s_sceneW, s_sceneH, farModel);
     }
     s_ctx->PSSetShaderResources(0, 8, oldSrv); s_ctx->PSSetSamplers(0, 2, oldSamp);
     s_ctx->VSSetConstantBuffers(1, 1, &oldVsCb1); s_ctx->PSSetConstantBuffers(2, 1, &oldPsCb2);

@@ -45,6 +45,14 @@ automated checks; change one thing at a time; show the sheet before moving on.
      bones solved in the mod (src/rigmath.h, checked against rig.py by tools/jackview); pelvis height scaled to our
      legs + two-bone foot IK on the stand-in's footprints; the stand-in's rest pose logged (coop/standin_rest.txt)
      for tools/jack2/rest_compare.py.
-   - *Part 2 (after an in-game look):* match the game's fog (read its constants), posture layer, support-hand IK
-     for two-handed guns, a lighter far-distance model, rest directions fixed from the real splicer log.
+   - *Part 2 done (2026-12-13, before the in-game look):* the game's distance fog read where the player is (head
+     volume, else zone: DistanceFogColor/Start/End, MaxFogContribution; logged on change) and applied in the
+     shader; posture layer (2 deg back per spine bone in the rest frame, neck keeps its world turn so the aim
+     holds, head +3 deg when not aiming; rigmath.h RigPosture); the look angle smoothed by a critically damped
+     spring (60 ms); left hand on two-handed guns by two-bone IK to a point along the gun's barrel axis (the
+     weapon axis nearest the aim), hand and fingers turned with the forearm, off while reloading / casting; a far
+     model (flag 2 sections, ~45k triangles, no hair cards / corneas) drawn when the body is under ~260 px tall.
+     All checked offline by tools/jackview (POSTURE, SUPPORT, far + fog pictures).
+   - *Still waiting on the in-game look:* grip numbers per gun, posture strength, fog colour scale, rest
+     directions from coop/standin_rest.txt (tools/jack2/rest_compare.py).
 9. **In-game judging** - Jack next to a splicer in three lighting setups; fix; release.

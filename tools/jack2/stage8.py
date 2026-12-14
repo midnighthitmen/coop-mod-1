@@ -17,7 +17,8 @@ JBM3 layout (little endian):
   u32 vertices; per vertex (76 bytes): f32 pos[3], f32 normal[3], f32 tangent[4] (w = bitangent sign),
                 f32 uv[2] (D3D: v down), u8 colour[4] (sRGB), u8 bones[4], u8 weights[4], f32 aux[4]
   u32 indices;  u32 each
-  u32 sections; per section: u32 first index, u32 count, u32 material, u32 flags (1 = two-sided)
+  u32 sections; per section: u32 first index, u32 count, u32 material, u32 flags (1 = two-sided, 2 = the far
+                model: drawn instead of the others when the body is small on screen)
                 materials: 0 skin, 1 cloth, 2 eye, 3 hair shell, 4 hair cards, 5 cornea (glass)
   u32 params;   f32 each: detail tiling pores u v, knit u v, twill u v, leather u v
 """
@@ -47,6 +48,12 @@ FLOOR_TO_ACTOR = 85.0
 MAT = {"skin": 0, "cloth": 1, "eye": 2, "shell": 3, "cards": 4, "cornea": 5}
 GAME_SUBSURF = {"jack_head_cage": 1, "jack_ear_L": 1, "jack_ear_R": 1}   # game level of detail (renders used 2)
 HAIR_COLOUR = (0.030, 0.017, 0.010)
+# the far model (flag 2): every part thinned out by collapsing edges, the face less than the clothes; the hair
+# cards, corneas and inner eye corners are left out (too small to see from there)
+FAR_KEEP = {"jack_head_cage": 0.30, "jack_ear_L": 0.25, "jack_ear_R": 0.25, "jack_eye_L": 0.35, "jack_eye_R": 0.35,
+            "jack_hair_helmet": 0.5, "jack_body": 0.2, "jack_sweater": 0.08, "jack_sweater_bands": 0.06,
+            "jack_trousers": 0.08, "jack_shoe_upper_L": 0.08, "jack_shoe_upper_R": 0.08, "jack_shoe_sole_L": 0.5,
+            "jack_shoe_sole_R": 0.5, "jack_shoe_laces_L": 0.4, "jack_shoe_laces_R": 0.4}
 t0 = time.time()
 
 
@@ -142,16 +149,21 @@ def point_attr(me, name, n=1):
 
 
 V_P, V_N, V_T, V_UV, V_C, V_B, V_W, V_A = [], [], [], [], [], [], [], []
-SECTIONS = {k: [] for k in MAT}          # kind -> list of index arrays (global indices)
+SECTIONS = {(k, lod): [] for k in MAT for lod in (0, 1)}   # (kind, model) -> list of index arrays (global)
 nbase = 0
 report = {}
-for o in parts:
+for o, LOD in [(o, 0) for o in parts] + [(o, 1) for o in parts if o.name in FAR_KEEP]:
     kind = kind_of(o)
     am = [m for m in o.modifiers if m.type == "ARMATURE"][0]
     am.show_viewport = False
     for m in o.modifiers:
         if m.type == "SUBSURF" and o.name in GAME_SUBSURF:
             m.levels = GAME_SUBSURF[o.name]
+    dec = None
+    if LOD:
+        dec = o.modifiers.new("__far", "DECIMATE")
+        dec.decimate_type = "COLLAPSE"
+        dec.ratio = FAR_KEEP[o.name]
     tri = o.modifiers.new("__tri", "TRIANGULATE")
     tri.keep_custom_normals = True
     tri.quad_method = "FIXED"
@@ -240,14 +252,19 @@ for o in parts:
     V_W.append(q[vi].astype(np.uint8))
     V_A.append(aux[c_])
     tri_idx = inv.reshape(-1, 3) + nbase
-    SECTIONS[kind].append(tri_idx[:, [0, 2, 1]])          # mirrored frame: reverse the winding
-    report[o.name] = {"kind": kind, "points": len(c_), "triangles": len(tri_idx)}
+    SECTIONS[(kind, LOD)].append(tri_idx[:, [0, 2, 1]])   # mirrored frame: reverse the winding
+    report[o.name + ("@far" if LOD else "")] = {"kind": kind, "points": len(c_), "triangles": len(tri_idx)}
     nbase += len(c_)
     ev.to_mesh_clear()
     o.modifiers.remove(tri)
+    if dec:
+        o.modifiers.remove(dec)
     am.show_viewport = True
-    print("PART %-22s %-6s %6d points %6d triangles" % (o.name, kind, len(c_), len(tri_idx)), flush=True)
+    print("PART %-22s %-6s %s %6d points %6d triangles" % (o.name, kind, "far " if LOD else "near", len(c_),
+                                                           len(tri_idx)), flush=True)
 
+NEAR_POINTS = sum(len(x) for x, (o, lod) in zip(V_P, [(o, 0) for o in parts] + [(o, 1) for o in parts
+                                                                                     if o.name in FAR_KEEP]) if not lod)
 P = np.concatenate(V_P).astype(np.float32)
 Nn = np.concatenate(V_N).astype(np.float32)
 Tt = np.concatenate(V_T).astype(np.float32)
@@ -258,12 +275,14 @@ Ww = np.concatenate(V_W).astype(np.uint8)
 Aa = np.concatenate(V_A).astype(np.float32)
 order = ["skin", "cloth", "eye", "shell", "cards", "cornea"]     # glass last (blended)
 IDX, SEC = [], []
-for k in order:
-    if not SECTIONS[k]:
-        continue
-    a = np.concatenate(SECTIONS[k]).reshape(-1)
-    SEC.append((sum(len(x) for x in IDX), len(a), MAT[k], 1 if k in ("cards", "shell", "cornea") else 0))
-    IDX.append(a)
+for lod in (0, 1):
+    for k in order:
+        if not SECTIONS[(k, lod)]:
+            continue
+        a = np.concatenate(SECTIONS[(k, lod)]).reshape(-1)
+        SEC.append((sum(len(x) for x in IDX), len(a), MAT[k],
+                    (1 if k in ("cards", "shell", "cornea") else 0) | (2 if lod else 0)))
+        IDX.append(a)
 IDX = np.concatenate(IDX).astype(np.uint32)
 tiling = json.load(open(os.path.join(os.path.dirname(BLEND_DIR), "stage6", "stage6.json")))["detail_tiling"]
 params = [*tiling["pores"], *tiling["knit"], *tiling["twill"], *tiling["leather"]]
@@ -299,7 +318,7 @@ print("JBM %s: %d bones, %d points, %d triangles, %.1f MB" % (path, NB, len(P), 
 # results come from rig.solve / rig.skin (the numbers the ROM checks were made with), in the game frame.
 rng = np.random.default_rng(8)
 mapped = [i for i in range(NB) if S.kind[i] == "mapped"]
-samples = rng.choice(len(P), 400, replace=False)
+samples = rng.choice(NEAR_POINTS, 400, replace=False)
 w_s = Ww[samples].astype(np.float64) / 255.0
 b_s = Bb[samples].astype(np.int64)
 P_model = np.stack([-P[samples, 1].astype(np.float64), -P[samples, 0].astype(np.float64),
@@ -323,7 +342,10 @@ with open(tp, "wb") as f:
         out = RG.skin(S, D, POS, P_model, b_s, w_s)
         f.write(to_game(out).astype(np.float32).tobytes())
 print("TEST %s: %d poses" % (tp, NPOSE))
-json.dump({"parts": report, "points": int(len(P)), "triangles": int(len(IDX) // 3), "sections": SEC,
+far_tris = sum(s[1] for s in SEC if s[3] & 2) // 3
+print("FAR MODEL %d triangles (near %d)" % (far_tris, len(IDX) // 3 - far_tris))
+json.dump({"parts": report, "points": int(len(P)), "triangles": int(len(IDX) // 3), "far_triangles": far_tris,
+           "sections": SEC,
            "uu_per_m": UU, "params": params}, open(os.path.join(REPORT, "stage8.json"), "w"),
           indent=1)
 print("STAGE8 OK %.0fs" % (time.time() - t0))

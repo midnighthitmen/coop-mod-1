@@ -45,8 +45,9 @@ Every player runs their own copy of the game world. The mod keeps the worlds tog
 - Each game still runs its own enemy brains: during a fight an enemy can be in a slightly different spot in
   each player's game. Turrets, cameras and alarm robots aren't shared yet (each player's own turrets shoot
   only at them).
-- Jack moves with the splicers' animations (so he walks, aims and reloads like them - long guns are held like a
-  pistol); his feet are fitted to the floor by the mod. Plasmid effects don't show on his hands. Without `coop\jack\` the old stand-in splicer body is shown instead.
+- Jack moves with the splicers' animations (so he walks, aims and reloads like them), standing a little straighter
+  than a splicer; his feet are fitted to the floor and his left hand reaches for the front of long guns while
+  aiming. Far away he is drawn with a lighter model, and he takes on the game's fog. Plasmid effects don't show on his hands. Without `coop\jack\` the old stand-in splicer body is shown instead.
 - The co-op menu is an overlay (F10), not part of the game's own menu yet.
 
 See `docs/analysis_and_plan.md` for the design and the roadmap.

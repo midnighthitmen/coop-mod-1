@@ -101,6 +101,49 @@ static bool IkTest(const RModelInfo& info) {
     return ok;
 }
 
+static float AngleDeg(const M3& m) { float c = (m.c[0].x + m.c[1].y + m.c[2].z - 1) * 0.5f; return acosf(fminf(fmaxf(c, -1), 1)) * 180 / kPi; }
+
+// Posture layer (body.cpp, rigmath.h RigPosture): 4 deg back per spine bone -> chest 12 deg back, neck/arms keep
+// their world turn, head lifts 3 deg, the neck moves backwards.
+static bool PostureTest(const RModelInfo& info, Rig& q) {
+    int sp[3] = { q.Find("Bip01_Spine"), q.Find("Bip01_Spine1"), q.Find("Bip01_Spine2") };
+    int nk = q.Find("bip01_neck"), hd = q.Find("bip01_head"), ua = q.Find("Bip01_L_UpperArm"), th = q.Find("Bip01_L_Thigh");
+    RigPosture(info.parents, q.delta, sp, nk, hd, PitchRot({ 1, 0, 0 }, 4 * kPi / 180), PitchRot({ 1, 0, 0 }, 3 * kPi / 180));
+    q.Solve();
+    float chest = AngleDeg(q.delta[sp[2]]), neck = AngleDeg(q.delta[nk]), arm = AngleDeg(q.delta[ua]), head = AngleDeg(q.delta[hd]);
+    float leg = AngleDeg(q.delta[th]), back = info.bind[nk].x - q.pos[nk].x;
+    Print("POSTURE: chest %.2f deg (12), neck %.2f (0), arm %.2f (0), head %.2f (3), leg %.2f (0), neck moved back %.1f uu",
+          chest, neck, arm, head, leg, back);
+    bool ok = fabsf(chest - 12) < 0.05f && neck < 0.05f && arm < 0.05f && fabsf(head - 3) < 0.05f && leg < 0.05f && back > 1;
+    Print("POSTURE %s", ok ? "OK" : "FAIL");
+    return ok;
+}
+
+// A two-handed aim (as body.cpp does it): the right hand brought in front of the chest, then the left hand onto the
+// front of the gun (22 units along the barrel = +X, 2 down, 3 to his left = -Y) by two-bone IK on the left arm.
+static bool SupportTest(const RModelInfo& info, Rig& q) {
+    int rua = q.Find("Bip01_R_UpperArm"), rfa = q.Find("Bip01_R_Forearm"), rh = q.Find("Bip01_R_Hand");
+    int lua = q.Find("Bip01_L_UpperArm"), lfa = q.Find("Bip01_L_Forearm"), lh = q.Find("Bip01_L_Hand");
+    q.Solve();
+    RVec sh = q.pos[rua];
+    RVec rGoal{ sh.x + 28, sh.y - 8, sh.z - 12 };
+    M3 f0 = q.delta[rfa];
+    RigTwoBone(q.pos[rua], q.pos[rfa], q.pos[rh], rGoal, { 0, 0, -1 }, q.delta[rua], q.delta[rfa]);
+    RigTurnBelow(info.parents, q.delta, rh, MulM(q.delta[rfa], T(f0)));
+    q.Solve();
+    RVec goal = Add(q.pos[rh], RVec{ 22, -3, -2 });
+    M3 l0 = q.delta[lfa];
+    float miss = RigTwoBone(q.pos[lua], q.pos[lfa], q.pos[lh], goal, { 0, 0, -1 }, q.delta[lua], q.delta[lfa]);
+    RigTurnBelow(info.parents, q.delta, lh, MulM(q.delta[lfa], T(l0)));
+    float wrist = AngleDeg(MulM(T(q.delta[lfa]), q.delta[lh]));
+    q.Solve();
+    float err = Len(Sub(q.pos[lh], goal)), elbowDown = q.pos[lua].z - q.pos[lfa].z;
+    Print("SUPPORT: left hand off by %.3f uu (out of reach %.2f), elbow %.1f uu below the shoulder, wrist bend %.1f deg (0)", err, miss, elbowDown, wrist);
+    bool ok = err < 0.5f && elbowDown > 0 && wrist < 0.05f;
+    Print("SUPPORT %s", ok ? "OK" : "FAIL");
+    return ok;
+}
+
 // ------------------------------------------------------------------------------------------------ drawing
 static uint16_t Half(float f) {
     uint32_t x; memcpy(&x, &f, 4);
@@ -145,6 +188,9 @@ int main(int argc, char** argv) {
     const RModelInfo& info = JackInfo();
     bool ok = SolverTest(info, argv[2]);
     ok = IkTest(info) && ok;
+    Rig straight(info); ok = PostureTest(info, straight) && ok;
+    Rig aim(info); ok = SupportTest(info, aim) && ok;
+    Print("FAR MODEL: %s", JackHasFar() ? "yes" : "no");
 
     ID3D11Device* dev = nullptr; ID3D11DeviceContext* ctx = nullptr;
     D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
@@ -185,7 +231,7 @@ int main(int argc, char** argv) {
     for (const char* b : { "Bip01_R_Finger2", "Bip01_R_Finger3", "Bip01_R_Finger4" }) fist.Turn(b, { -1, 0, 0 }, 70);
     for (const char* b : { "Bip01_R_Finger21", "Bip01_R_Finger31", "Bip01_R_Finger41", "Bip01_R_Finger22", "Bip01_R_Finger32", "Bip01_R_Finger42" }) fist.Turn(b, { -1, 0, 0 }, 60);
     fist.Solve();
-    struct Shot { const char* name; const Rig* rig; Cam cam; };
+    struct Shot { const char* name; const Rig* rig; Cam cam; bool farModel = false; bool fog = false; };
     float d = 330;
     auto around = [&](float deg, float dist, RVec look, float z) { float a = deg * kPi / 180; return Cam{ { look.x + cosf(a) * dist, look.y + sinf(a) * dist, z }, look, 40 }; };
     int hd = rest.Find("bip01_head"), hr = rest.Find("Bip01_R_Hand");
@@ -198,13 +244,18 @@ int main(int argc, char** argv) {
         { "face", &rest, Cam{ { head.x + 55, head.y - 14, head.z + 2 }, head, 30 } },
         { "face_side", &rest, Cam{ { head.x + 18, head.y - 58, head.z + 2 }, head, 30 } },
         { "hand", &fist, Cam{ { hand.x + 35, hand.y + 18, hand.z + 25 }, hand, 35 } },
+        { "far_front", &rest, around(0, d, { 0, 0, -2 }, -2), true }, { "far_q34", &pose, around(-50, d, { 0, 0, -2 }, 10), true },
+        { "fog_q34", &pose, around(-50, d, { 0, 0, -2 }, 10), false, true },
+        { "posture_side", &straight, around(-90, d, { 0, 0, -2 }, -2) },
+        { "aim_q34", &aim, around(-40, 260, { 10, 0, 30 }, 40) }, { "aim_side", &aim, around(-90, 260, { 10, 0, 30 }, 40) },
     };
     for (auto& s : shots) {
         JackView v; MakeView(s.cam, (float)W / H, v);
         float bg[4] = { 0.03f, 0.03f, 0.035f, 1 };
         ctx->ClearRenderTargetView(rtv, bg); ctx->ClearDepthStencilView(dsv, D3D11_CLEAR_DEPTH, 1, 0);
         std::vector<float> m; s.rig->Skin(m);
-        JackDraw(ctx, v, m.data(), envS, rtv, dsv, W, H);
+        if (s.fog) { v.fogColour[0] = 0.02f; v.fogColour[1] = 0.05f; v.fogColour[2] = 0.07f; v.fogStart = 100; v.fogEnd = 700; v.fogMax = 0.9f; }
+        JackDraw(ctx, v, m.data(), envS, rtv, dsv, W, H, s.farModel);
         ctx->CopyResource(st, rt);
         D3D11_MAPPED_SUBRESOURCE mp; ctx->Map(st, 0, D3D11_MAP_READ, 0, &mp);
         std::vector<unsigned char> rgb(W * H * 3);

@@ -191,12 +191,16 @@ bool JackGfx(ID3D11Device* dev) {
 
 // ------------------------------------------------------------------------------------------------ drawing
 void JackDraw(ID3D11DeviceContext* c, const JackView& v, const float* skin, ID3D11ShaderResourceView* env,
-              ID3D11RenderTargetView* rtv, ID3D11DepthStencilView* dsv, unsigned width, unsigned height) {
+              ID3D11RenderTargetView* rtv, ID3D11DepthStencilView* dsv, unsigned width, unsigned height, bool farModel) {
     if (!g_gfxOk) return;
-    struct CB { float vp[4][4]; float camPos[4], camRight[4], camUp[4], camFwd[4], params[4], tile0[4], tile1[4]; } cb{};
+    if (!JackHasFar()) farModel = false;
+    struct CB { float vp[4][4]; float camPos[4], camRight[4], camUp[4], camFwd[4], params[4], tile0[4], tile1[4], fog[4], fogR[4]; } cb{};
     memcpy(cb.vp, v.vp, sizeof(cb.vp));
     memcpy(cb.camPos, v.camPos, 12); memcpy(cb.camRight, v.camRight, 12); memcpy(cb.camUp, v.camUp, 12); memcpy(cb.camFwd, v.camFwd, 12);
     cb.params[0] = v.envStrength; cb.params[1] = v.floor;
+    memcpy(cb.fog, v.fogColour, 12); cb.fog[3] = v.fogMax;
+    cb.fogR[0] = v.fogStart; cb.fogR[1] = v.fogEnd > v.fogStart + 1 ? 1.0f / (v.fogEnd - v.fogStart) : 0.0f;
+    if (cb.fogR[1] == 0) cb.fog[3] = 0;
     for (int k = 0; k < 4 && k < (int)g_params.size(); ++k) cb.tile0[k] = g_params[k];
     for (int k = 0; k < 4 && k + 4 < (int)g_params.size(); ++k) cb.tile1[k] = g_params[k + 4];
     D3D11_MAPPED_SUBRESOURCE m;
@@ -218,6 +222,7 @@ void JackDraw(ID3D11DeviceContext* c, const JackView& v, const float* skin, ID3D
     c->PSSetSamplers(0, 2, ss);
     c->PSSetShaderResources(7, 1, &env);
     for (auto& s : g_sec) {
+        if (((s.flags & 2) != 0) != farModel) continue;
         ID3D11ShaderResourceView* t[7] = {};
         if (s.material == kSkin) { t[0] = g_tex[tSkinCol]; t[1] = g_tex[tSkinNrm]; t[2] = g_tex[tSkinM1]; t[3] = g_tex[tSkinM2]; t[4] = g_tex[tPores]; }
         else if (s.material == kCloth) { t[0] = g_tex[tClothCol]; t[1] = g_tex[tClothNrm]; t[2] = g_tex[tClothM1]; t[3] = g_tex[tClothM2]; t[4] = g_tex[tKnit]; t[5] = g_tex[tTwill]; t[6] = g_tex[tLeather]; }
@@ -233,5 +238,7 @@ void JackDraw(ID3D11DeviceContext* c, const JackView& v, const float* skin, ID3D
     ID3D11ShaderResourceView* none[8] = {};
     c->PSSetShaderResources(0, 8, none);
 }
+
+bool JackHasFar() { for (auto& s : g_sec) if (s.flags & 2) return true; return false; }
 
 const unsigned char* JackDevVertices(size_t& count) { count = g_v.size(); return (const unsigned char*)g_v.data(); }

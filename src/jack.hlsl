@@ -1,7 +1,7 @@
 // Our player model's shader (src/jackdraw.cpp). Compiled when the mod is built (build.bat: fxc) and kept in
 // the DLL, so nothing is compiled while the game runs (safer under Proton).
 cbuffer C : register(b0) { float4 r0; float4 r1; float4 r2; float4 r3; float4 camPos; float4 camRight; float4 camUp; float4 camFwd;
-                           float4 params; float4 tile0; float4 tile1; };
+                           float4 params; float4 tile0; float4 tile1; float4 fog; float4 fogR; };
 cbuffer B : register(b1) { float4 bones[240]; };
 cbuffer M : register(b2) { int4 mat; };
 Texture2D tCol : register(t0); Texture2D tNrm : register(t1); Texture2D tM1 : register(t2); Texture2D tM2 : register(t3);
@@ -31,6 +31,8 @@ float VisSmith(float nv, float nl, float a2) { float gv = nl * sqrt(nv * nv * (1
 float FSchlick(float f0, float c) { float x = 1 - c; float x2 = x * x; return f0 + (1 - f0) * x2 * x2 * x; }
 float FRough(float f0, float nv, float r) { float x = 1 - nv; float x2 = x * x; return f0 + (max(1 - r, f0) - f0) * x2 * x2 * x; }
 float SpecOcc(float nv, float ao, float r) { return saturate(pow(abs(nv + ao), exp2(-16 * r - 1)) - 1 + ao); }
+// the game's distance fog: linear from fogR.x (start) at rate fogR.y, up to fog.a
+float FogAt(float3 wp) { return fog.a * saturate((length(wp - camPos.xyz) - fogR.x) * fogR.y); }
 float3 Nts(float2 xy) { xy = xy * 2 - 1; return float3(xy, sqrt(saturate(1 - dot(xy, xy)))); }
 float3 Udn(float3 a, float3 b, float s) { return normalize(float3(a.xy + b.xy * s, a.z)); }
 float Bayer(float2 p) {
@@ -66,7 +68,7 @@ float4 ps(VO i, bool front : SV_IsFrontFace) : SV_Target {
         float nv = saturate(dot(N0, V)) + 1e-4, nl = saturate(dot(N0, Ld)), nh = saturate(dot(N0, Hh));
         float F = FSchlick(0.025, saturate(dot(V, Hh)));
         float3 s = key * min(Spec1(nh, nv, nl, 0.06) * F, 6.0) + EnvAt(reflect(-V, N0), 2) * params.x * FSchlick(0.025, nv);
-        return float4(s, 0);
+        return float4(s * (1 - FogAt(i.wp)), 0);
     }
     float3 albedo = Lin(i.c.rgb), N = N0, Nd = N0;
     float ao = 1, rough = 0.5, f0 = 0.04, specK = 1, cav = 1, wrapR = 0.15, wrapG = 0.15, wrapB = 0.15, transl = 0, sheen = 0;
@@ -128,5 +130,5 @@ float4 ps(VO i, bool front : SV_IsFrontFace) : SV_Target {
         col += transl * key * float3(1.0, 0.28, 0.12) * (pow(saturate(dot(V, -Ld)), 2) * 0.5 + saturate(-ndl) * 0.2);
     if (sheen > 0)   // wool: a soft glow at grazing angles
         col += sheen * lerp(albedo, 1, 0.4) * (key * Charlie(nh, 0.45) * nl / (4 * (nl + nv - nl * nv) + 1e-4) * 0.5 + irr * pow(1 - nv, 3) * 0.35 * ao);
-    return float4(col, 1);
+    return float4(lerp(col, fog.rgb, FogAt(i.wp)), 1);
 }
