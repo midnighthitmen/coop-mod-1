@@ -69,3 +69,9 @@ automated checks; change one thing at a time; show the sheet before moving on.
      length), not limb directions, and world-delta copying already cancels them - no rest offsets needed.
    - *Known:* the splicers' gun poses hold long guns far from the body, so the left hand reaches the gun under the
      receiver rather than the tommy gun's front grip; Jack's own animations would fix that (not planned).
+   - *Done 2026-12-15 (v0.17.0):* Jack's own long-gun animations (src/gunanim.h): shouldered aim with breathing,
+     fire kick, reload (stock out, gun tilted, magazine out, hip pouch, new one pushed in, back to the grip). The
+     clips move the gun; both arms reach it by IK. Judged in game (1-Medical) with every long gun, from both sides,
+     looking up/down, walking. *Known:* one clip set for all long guns (the shotgun and crossbow reload a
+     magazine too); the right wrist bends a lot (~85 deg offline) because his pistol-style grip is held close to the
+     shoulder.

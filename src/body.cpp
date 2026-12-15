@@ -11,6 +11,7 @@
 #include "script.h"
 #include "render.h"
 #include "rigmath.h"
+#include "gunanim.h"
 #include "log.h"
 
 // Player bodies: our own model, drawn by us (render.cpp), moved by the bones of a hidden stand-in splicer that the
@@ -78,6 +79,18 @@ static float s_curl = 50.0f;   // left-hand fingers closing round the gun (degre
 static bool s_devSupport = true;
 static float s_grip[3] = { 14.0f, 5.0f, 3.0f };
 static float s_gripPistol[3] = { -2.0f, -4.0f, 5.0f };   // the pistol: under and beside the right hand (dev: grippistol F U L)
+// Jack's own long-gun animations (src/gunanim.h): on / off, and where the left hand holds each gun (from the grip:
+// along the barrel, up, to the left).   dev: !upperanim gunanim 0|1, !upperanim gungrip F U L (the gun in hand),
+// !upperanim gunclip aim|fire|reload (play it now), !upperanim gunloop 0|1 (repeat the played clip)
+static bool s_devGunAnim = true;
+struct LongGrip { const char* cls; float g[3]; };
+static LongGrip s_longGrip[] = {
+    { "MachineGun", { 22, 0, 0 } }, { "Shotgun", { 24, -1, 0 } }, { "GrenadeLauncher", { 22, -1, 0 } },
+    { "ChemicalThrower", { 22, 0, 0 } }, { "Crossbow", { 22, -1, 0 } },
+};
+static LongGrip* LongGun(const std::string& cls) { for (auto& l : s_longGrip) if (cls == l.cls) return &l; return nullptr; }
+static int s_devGunClip = -1; static bool s_devGunLoop = false; static DWORD s_devGunClipAt = 0; static float s_devGunHold = -1;   // gunhold T: hold the clip at T s
+static std::string s_lastLongGun;
 static float s_devFog = 1.0f;           // dev: !upperanim fog N (strength; 0 = no fog on our model)
 static void SetTiny(void* a, bool tiny) {
     static void* fn = ScriptFindFunction(EngineFindClass("Engine", "Actor"), "SetDrawScale");
@@ -161,7 +174,7 @@ static void ProbeTick(const std::string& wantMesh) {
 static RModelInfo s_model;
 static bool s_modelTried = false;
 
-struct Held { void* actor = nullptr; int index = -1; std::string mesh; GhostBoneName socket; int flip = 0; };   // the weapon model in a body's hand
+struct Held { void* actor = nullptr; int index = -1; std::string mesh; GhostBoneName socket; int flip = 0; int barrel = 0, top = 0; };   // barrel/top: the weapon's own axes (gunanim.h), 0 = not found yet   // the weapon model in a body's hand
 // The upper body: a second hidden stand-in that stands still and plays the aiming / firing / reloading animations.
 struct Upper {
     void* actor = nullptr; int index = -1; std::string mesh;
@@ -176,6 +189,7 @@ struct Upper {
     bool hidden = false, held = false;
     int handle = -1, topHandle = -1;
     DWORD topEnd = 0;
+    DWORD fireMs = 0, reloadMs = 0, castEnd = 0, aimMs = 0;   // our long-gun clips: when the last shot / reload started
 };
 struct Tracked {
     void* actor = nullptr; int index = -1; std::string mesh;
@@ -183,7 +197,7 @@ struct Tracked {
     Upper upper;
     std::vector<int> map;          // our bone -> stand-in bone (in Rest order), -1 if it has none
     bool mapped = false, hidden = false;
-    float pitchS = 0, pitchV = 0, supportW = 0;   // smoothed look angle (and its speed); left-hand grip weight
+    float pitchS = 0, pitchV = 0, supportW = 0, gunW = 0;   // smoothed look angle (and its speed); left-hand grip weight; our gun clips' weight
     DWORD poseMs = 0;
     std::vector<GhostBoneName> names; std::vector<int> parents;   // stick-figure test
 };
@@ -339,6 +353,15 @@ void BodyDevUpperAnim(const char* arg) {
     if (!strcmp(slot, "support")) s_devSupport = atoi(name) != 0;
     if (!strcmp(slot, "fog")) s_devFog = (float)atof(name);
     if (!strcmp(slot, "far")) RenderDevFar(atoi(name));
+    if (!strcmp(slot, "gunanim")) s_devGunAnim = atoi(name) != 0;
+    if (!strcmp(slot, "gunloop")) s_devGunLoop = atoi(name) != 0;
+    if (!strcmp(slot, "gunhold")) s_devGunHold = (float)atof(name);
+    if (!strcmp(slot, "gunclip")) { s_devGunClip = !strcmp(name, "fire") ? kGunClipFire : !strcmp(name, "reload") ? kGunClipReload : -1; s_devGunClipAt = GetTickCount(); }
+    if (!strcmp(slot, "gungrip")) {
+        float f, up, l; LongGrip* g = LongGun(s_lastLongGun);
+        if (g && sscanf(arg, "%*s %f %f %f", &f, &up, &l) == 3) { g->g[0] = f; g->g[1] = up; g->g[2] = l; }
+        if (g) Log("Body: dev %s left-hand grip %.1f along, %.1f up, %.1f left", g->cls, g->g[0], g->g[1], g->g[2]);
+    }
     if (!strcmp(slot, "grippistol")) {
         float f, up, l;
         if (sscanf(arg, "%*s %f %f %f", &f, &up, &l) == 3) { s_gripPistol[0] = f; s_gripPistol[1] = up; s_gripPistol[2] = l; }
@@ -399,8 +422,12 @@ static void UpdateUpper(Tracked& t, const BodyGhost& g) {
         if (channel) { u.topHandle = h; u.topEnd = end; } else { u.handle = h; u.oneShotEnd = end; }
     };
     bool restartIdle = kind != u.kind || u.gen != s_devGen;
+    if (kind != u.kind) u.aimMs = now;
     u.kind = kind; u.gen = s_devGen;
-    if (cast) playOnce(PickAnim(u.actor, kCast, 4), 0);
+    bool longGun = kind == "gun" && s_devGunAnim && LongGun(g.weapon);
+    if (cast) { playOnce(PickAnim(u.actor, kCast, 4), 0); u.castEnd = u.oneShotEnd; }
+    else if (fired && longGun) u.fireMs = now ? now : 1;
+    else if (g.reloading && longGun && !u.reloadPlayed && !busy) { u.reloadMs = now ? now : 1; u.reloadPlayed = true; }
     else if (fired && kind == "gun") playOnce(PickAnim(u.actor, kGunFire, 1), s_devFireChannel);
     else if (fired && kind == "melee") playOnce(PickAnim(u.actor, kMeleeSwing, 3, true), 0);
     else if (g.reloading && kind == "gun" && !u.reloadPlayed && !busy) { playOnce(PickAnim(u.actor, kGunReload, 2), 0); u.reloadPlayed = true; }
@@ -501,8 +528,8 @@ static M3 Blend(const M3& a, const M3& b, float w) {   // a -> b
 // look-up/down angle each one takes: with a weapon the arms aim with the full angle (spine 30 %, 60 %, then 100 %
 // from the neck on); without one only the neck and head turn.
 struct BoneShares { bool ready = false; std::vector<bool> upper; std::vector<float> aim, look; int hand = -1, pelvis = -1, thigh[2] = { -1, -1 }, calf[2] = { -1, -1 }, foot[2] = { -1, -1 };
-                    int spine[3] = { -1, -1, -1 }, neck = -1, head = -1, lArm = -1, lFore = -1, lHand = -1, clav[2] = { -1, -1 };
-                    std::vector<int> lThumb; };
+                    int spine[3] = { -1, -1, -1 }, neck = -1, head = -1, lArm = -1, lFore = -1, lHand = -1, rArm = -1, rFore = -1, clav[2] = { -1, -1 };
+                    std::vector<int> lThumb, rThumb; std::vector<bool> gunUpright; };
 static BoneShares s_shares;
 static void MakeShares() {
     if (s_shares.ready) return;
@@ -515,7 +542,8 @@ static void MakeShares() {
     s_shares.spine[0] = find("Bip01_Spine"); s_shares.spine[1] = sp1; s_shares.spine[2] = sp2;
     s_shares.neck = neck; s_shares.head = head;
     s_shares.clav[0] = find("Bip01_L_Clavicle"); s_shares.clav[1] = find("Bip01_R_Clavicle");
-    s_shares.lThumb = { find("Bip01_L_Finger0") };
+    s_shares.lThumb = { find("Bip01_L_Finger0") }; s_shares.rThumb = { find("Bip01_R_Finger0") };
+    s_shares.rArm = find("Bip01_R_UpperArm"); s_shares.rFore = find("Bip01_R_Forearm");
     s_shares.lArm = find("Bip01_L_UpperArm"); s_shares.lFore = find("Bip01_L_Forearm"); s_shares.lHand = find("Bip01_L_Hand");
     const char* sides[2] = { "L", "R" };
     for (int k = 0; k < 2; ++k) {
@@ -524,6 +552,8 @@ static void MakeShares() {
         snprintf(b, 32, "Bip01_%s_Calf", sides[k]); s_shares.calf[k] = find(b);
         snprintf(b, 32, "Bip01_%s_Foot", sides[k]); s_shares.foot[k] = find(b);
     }
+    s_shares.gunUpright.assign(n, false);
+    for (int b : { sp1, sp2, neck, head, s_shares.clav[0], s_shares.clav[1] }) if (b >= 0) s_shares.gunUpright[b] = true;
     s_shares.upper.assign(n, false); s_shares.aim.assign(n, 0); s_shares.look.assign(n, 0);
     for (int i = 0; i < n; ++i) {
         for (int b = i; b >= 0; b = s_model.parents[b]) {
@@ -600,6 +630,18 @@ static bool Pose(Tracked& t, RBody& out) {
             Log("Body: dev Jack: lowest mapped bone %d at %.1f below centre; stand-in collision half-height %.1f; my half-height %.1f", li, -lo, Rd<float>(t.actor, ch), me ? Rd<float>(me, ch) : -1.0f);
         }
     }
+    // long guns: our own clips (1c, 2b); the chest, neck, head and shoulders stand upright instead of the splicer's
+    LongGrip* lg = LongGun(t.held.mesh);
+    GunKey gk{};
+    {
+        bool casting = u.castEnd && nowMs < u.castEnd;
+        bool want = s_devGunAnim && useUpper && u.kind == "gun" && lg && t.held.actor && !casting;
+        float rate = dt < 0.25f ? dt * 8 : 1;
+        t.gunW += ((want ? 1.0f : 0.0f) - t.gunW) * (rate > 1 ? 1 : rate);
+        if (!lg || !t.held.actor || (!want && t.gunW < 0.01f)) t.gunW = 0;
+    }
+    bool longGun = t.gunW > 0.001f;
+    float gunUp = t.gunW * u.weight;
     // 1. turns: the stand-in's (blended with the upper-body stand-in, tipped by the look angle); a bone it lacks
     //    follows its parent; the computed bones (twist, half-angle) come at the end
     const M3 I = Ident();
@@ -610,6 +652,7 @@ static bool Pose(Tracked& t, RBody& out) {
         bindW[i] = Add(Mul(ra, s_model.bind[i]), loc);
         if (have[i]) {
             if (useUpper && s_shares.upper[i]) { M3 du; float c[12]; if (BoneDelta(u.actor, rest, t.map[i], rau, du, c)) delta[i] = Blend(delta[i], du, u.weight); }
+            if (gunUp > 0 && s_shares.gunUpright[i]) delta[i] = Blend(delta[i], I, gunUp);
             float share = u.weight * s_shares.aim[i] + (1 - u.weight) * s_shares.look[i];
             if (share > 0 && pitch != 0) delta[i] = MulM(PitchRot(ra.c[0], pitch * share), delta[i]);
         } else delta[i] = p >= 0 ? delta[p] : I;
@@ -629,6 +672,23 @@ static bool Pose(Tracked& t, RBody& out) {
     if (postureDeg != 0 || s_headUp != 0)
         RigPosture(s_model.parents, delta, s_shares.spine, s_shares.clav, s_shares.head, PitchRot(ra.c[0], postureDeg * kDeg),
                    PitchRot(ra.c[0], s_headUp * kDeg * (1 - u.weight)));
+    // 1c. Jack's own long-gun clips (gunanim.h) instead of the splicer's pistol moves: the chest turn and head here,
+    //     the arms after the legs. Not while a plasmid is cast (the splicer's throw shows that).
+    if (longGun) {
+        s_lastLongGun = t.held.mesh;
+        gk = GunSample(kGunClipAim, (nowMs - u.aimMs) / 1000.0f);
+        if (s_devGunClip >= 0) {   // dev: a clip played on demand (looped with a short pause, if asked)
+            float td = (nowMs - s_devGunClipAt) / 1000.0f, len = GunClipLength(s_devGunClip);
+            if (s_devGunLoop) td = fmodf(td, len + 0.8f);
+            if (s_devGunHold >= 0) td = s_devGunHold;
+            if (td <= len) gk = GunAddKeys(gk, GunSample(s_devGunClip, td), 1);
+            else if (!s_devGunLoop) s_devGunClip = -1;
+        }
+        if (u.reloadMs) { float tr = (nowMs - u.reloadMs) / 1000.0f; if (tr <= GunClipLength(kGunClipReload)) gk = GunAddKeys(gk, GunSample(kGunClipReload, tr), 1); else u.reloadMs = 0; }
+        if (u.fireMs) { float tf = (nowMs - u.fireMs) / 1000.0f; if (tf <= GunClipLength(kGunClipFire)) gk = GunAddKeys(gk, GunSample(kGunClipFire, tf), 1); else u.fireMs = 0; }
+        int sp[2] = { s_shares.spine[1], s_shares.spine[2] };
+        GunTorso(s_model.parents, delta, sp, s_shares.neck, s_shares.head, gk, ra, t.gunW * u.weight);
+    }
     // 2. the pelvis goes where the stand-in's is, its height above the floor scaled to our legs (the splicer's are
     //    longer); then the feet are put back on the stand-in's footprints by bending our knees (two-bone IK)
     int pel = s_shares.pelvis;
@@ -649,6 +709,44 @@ static bool Pose(Tracked& t, RBody& out) {
             RigTwoBone(pos[th], pos[ca], pos[fo], target, Mul(delta[th], ra.c[0]), delta[th], delta[ca]);
         }
         RigPositions(s_model.parents, bindW, delta, pos);
+    }
+    // 2b. long guns: both arms onto the gun where our clip puts it. How the weapon sits in the hand comes from the
+    //     upper-body stand-in (its hand and weapon spot); which of the weapon's axes is the barrel is found once, while
+    //     that stand-in aims it straight ahead.
+    if (longGun && s_shares.hand >= 0 && t.map[s_shares.hand] >= 0 && s_shares.neck >= 0 && t.held.socket.index > 0) {
+        int kh2 = t.map[s_shares.hand];
+        float h[12], g[12];
+        if (StandInCoords(u.actor, rest.fnames[kh2], h) && StandInCoords(u.actor, t.held.socket, g, true)) {
+            M3 H = CoordsRot(h), mesh = CoordsRot(g);
+            int flip = s_devFlip >= 0 ? s_devFlip : t.held.flip;
+            if (flip == 1) { mesh.c[0] = Scale(mesh.c[0], -1); mesh.c[2] = Scale(mesh.c[2], -1); }
+            if (flip == 2) { mesh.c[0] = Scale(mesh.c[0], -1); mesh.c[1] = Scale(mesh.c[1], -1); }
+            bool oneShot = u.oneShotEnd && nowMs < u.oneShotEnd;
+            if (!t.held.barrel && u.weight > 0.95f && !oneShot) {
+                GunSnapAxes(mesh, rau.c[0], { 0, 0, 1 }, t.held.barrel, t.held.top);
+                RVec bv = GunAxis(mesh, t.held.barrel);
+                Log("Body: %s: its barrel is axis %d, its top axis %d (barrel %.0f deg off the stand-in's aim)", t.held.mesh.c_str(), t.held.barrel, t.held.top,
+                    acosf(fminf(1, Dot(bv, rau.c[0]))) / kDeg);
+            }
+            if (t.held.barrel) {
+                GunIn in; in.body = ra; in.pitch = pitch; in.pivot = pos[s_shares.neck]; in.pivotBind = s_model.bind[s_shares.neck];
+                in.handS = H; in.meshS = mesh; in.spotInHand = Mul(T(H), RVec{ g[0] - h[0], g[1] - h[1], g[2] - h[2] });
+                in.handRestW = MulM(ra, rest.rot[kh2]); in.barrel = t.held.barrel; in.top = t.held.top;
+                for (int k = 0; k < 3; ++k) in.grip[k] = lg->g[k];
+                in.curl = s_curl; in.w = t.gunW * u.weight;
+                GunBones gb; gb.rArm = s_shares.rArm; gb.rFore = s_shares.rFore; gb.rHand = s_shares.hand;
+                gb.lArm = s_shares.lArm; gb.lFore = s_shares.lFore; gb.lHand = s_shares.lHand; gb.lThumb = s_shares.lThumb; gb.rThumb = s_shares.rThumb;
+                GunOut go = GunArms(s_model.parents, bindW, delta, pos, gb, in, gk);
+                static DWORD lastLog = 0;
+                if (s_devBoneLog && nowMs - lastLog > 1000) {
+                    lastLog = nowMs;
+                    auto local = [&](RVec p) { return Mul(T(ra), Sub(p, loc)); };
+                    RVec sp = local(go.spot), lw = local(go.leftWrist);
+                    Log("Body: dev own %s clip: weight %.2f, grip at %.0f %.0f %.0f, left wrist at %.0f %.0f %.0f, out of reach right %.1f left %.1f, fire %d reload %d, lean %.0f deg",
+                        t.held.mesh.c_str(), in.w, sp.x, sp.y, sp.z, lw.x, lw.y, lw.z, go.rightMiss, go.leftMiss, (int)(u.fireMs != 0), (int)(u.reloadMs != 0), leanDeg);
+                }
+            }
+        }
     }
     // 3. the weapon keeps the place it has in the hand of the stand-in whose arm we follow: in the hand's own frame
     int hi = s_shares.hand, kh = hi >= 0 ? t.map[hi] : -1;
@@ -677,7 +775,8 @@ static bool Pose(Tracked& t, RBody& out) {
     //    the left hand does those): two-bone IK on our left arm, the elbow bending the way it does now
     {
         bool busy = u.oneShotEnd && GetTickCount() < u.oneShotEnd;
-        bool want = s_devSupport && placed && useUpper && u.kind == "gun" && !busy && TwoHanded(t.held.mesh);
+        bool want = s_devSupport && placed && useUpper && u.kind == "gun" && !busy && TwoHanded(t.held.mesh) && !longGun;
+        if (longGun) t.supportW = 0;   // our own clips hold long guns (2b)
         float rate = dt < 0.25f ? dt * 8 : 1;
         t.supportW += ((want ? 1.0f : 0.0f) - t.supportW) * (rate > 1 ? 1 : rate);
         int ua = s_shares.lArm, fa = s_shares.lFore, ha = s_shares.lHand;

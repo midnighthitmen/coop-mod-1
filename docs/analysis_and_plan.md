@@ -204,6 +204,14 @@ Little Sisters and scripted sequences will need one-by-one work.
   model); !walkerstand DIST AZ TURN (a standing test Jack DIST units away, AZ deg off my view, my view turned to
   him, facing me + TURN; with !upperanim show 1 a splicer stands beside him for comparison), GiveWeapon /
   GiveItem / LeftMousePressed / HandleReloadAndBioAmmo console commands for real-input tests.
+  Long guns (v0.17.0): Jack's own clips, src/gunanim.h (aim with breathing, fire kick, 2 s reload) move the GUN
+  in the body frame (grip offset from the neck, pitch/yaw/roll, left hand on grip / magazine / hip pouch, chest
+  turn, head drop); both arms reach it by an elbow-hinge two-bone IK (GunArm) and the right hand is turned so the
+  weapon's barrel/top axes (found once on the upper stand-in aiming straight: barrel axis 1, top 3 for every long
+  gun) point where the clip says. Chest, neck, head and clavicles stand upright (splicer's upper body ignored),
+  the look pitch turns the gun about the neck. Network unchanged (shots, reloading flag, weapon, pitch).
+  Dev: !upperanim gunanim 0|1, gungrip F U L (the gun last held), gunclip aim|fire|reload, gunloop 0|1,
+  gunhold T (hold the clip at T s, -1 = play). Offline: jackview prints GUN ... OK (6 poses) and gun_*.bmp.
   Feet fix: a player's centre is 68 above the floor (CollisionHeight) but the splicer skeleton hangs its toes ~82
   below its centre -> bodies sank ~14 units. Stand-ins are now raised by (rest-pose lowest bone - my half-height +
   1.5 sole); the rest pose is now measured even without jack.jbm. The !walker test circle ignores walls (test only;

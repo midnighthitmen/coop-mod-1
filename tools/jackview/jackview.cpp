@@ -12,6 +12,7 @@
 #include <vector>
 #include "jackdraw.h"
 #include "rigmath.h"
+#include "gunanim.h"
 
 static void Print(const char* fmt, ...) { va_list a; va_start(a, fmt); vprintf(fmt, a); va_end(a); printf("\n"); }
 static const float kPi = 3.14159265f;
@@ -154,6 +155,74 @@ static bool SupportTest(const RModelInfo& info, Rig& q) {
     return ok;
 }
 
+// Jack's own long-gun clips (src/gunanim.h) on a stand-in-like start pose (both arms held forward, as the splicers'
+// pistol aim): the right hand must reach the grip with the weapon turned as asked, the left the point the clip says.
+// The weapon sits in the hand as a pistol grip does: barrel along the hand, top on the thumb side, the grip in the palm.
+struct GunPose { Rig rig; GunOut out; explicit GunPose(const RModelInfo& i) : rig(i) {} };
+static bool GunTest(const RModelInfo& info, GunPose& g, int clip, float t, const char* label, float pitchDeg = 0) {
+    Rig& q = g.rig;
+    q.Turn("Bip01_R_UpperArm", { 0, 0, 1 }, -75); q.Turn("Bip01_R_Forearm", { 0, 0, 1 }, -15);
+    q.Turn("Bip01_L_UpperArm", { 0, 0, 1 }, 75); q.Turn("Bip01_L_Forearm", { 0, 0, 1 }, 15);
+    q.Solve();
+    GunBones b;
+    b.rArm = q.Find("Bip01_R_UpperArm"); b.rFore = q.Find("Bip01_R_Forearm"); b.rHand = q.Find("Bip01_R_Hand");
+    b.lArm = q.Find("Bip01_L_UpperArm"); b.lFore = q.Find("Bip01_L_Forearm"); b.lHand = q.Find("Bip01_L_Hand");
+    b.lThumb = { q.Find("Bip01_L_Finger0") }; b.rThumb = { q.Find("Bip01_R_Finger0") };
+    int sp[2] = { q.Find("Bip01_Spine1"), q.Find("Bip01_Spine2") }, nk = q.Find("bip01_neck"), hd = q.Find("bip01_head");
+    GunKey k = GunAddKeys(GunSample(kGunClipAim, 0), GunSample(clip, t), clip == kGunClipAim ? 0.0f : 1.0f);
+    GunTorso(info.parents, q.delta, sp, nk, hd, k, Ident(), 1);
+    q.Solve();
+    GunIn in; in.body = Ident(); in.pitch = pitchDeg * kPi / 180; in.pivot = q.pos[nk]; in.pivotBind = info.bind[nk];
+    in.handRestW = Ident();
+    in.handS = q.delta[b.rHand];
+    RVec L = Norm(Sub(info.bind[q.Find("Bip01_R_Finger2")], info.bind[b.rHand]));
+    RVec barrel = Norm(Add(Scale(L, cosf(15 * kPi / 180)), Scale(RVec{ 1, 0, 0 }, sinf(15 * kPi / 180))));
+    M3 inHand = GunFrame(barrel, { 1, 0, 0 });   // mesh X = barrel, Y = top, Z = left
+    in.meshS = MulM(in.handS, inHand); in.barrel = 1; in.top = 2;
+    in.spotInHand = { 1, 4, -3 };
+    in.grip[0] = 22; in.grip[1] = -2; in.grip[2] = 0;
+    if (getenv("JV_SWEEP") && !strcmp(label, "aim")) {   // try grip places and elbow directions: the straightest right wrist
+        GunBase keep = kGunBase;
+        for (float gx : { 34.f, 38.f, 42.f, 46.f }) for (float gy : { 4.f, 8.f, 12.f }) for (float gz : { -4.f, -8.f, -12.f })
+        for (float eo : { 0.5f, 1.0f }) for (float ed : { 0.2f, 0.6f, 1.2f }) for (float eb : { -0.3f, 0.3f }) {
+            Rig r = q; kGunBase.x = gx; kGunBase.y = gy; kGunBase.z = gz; GunIn i2 = in; i2.elbowOut = eo; i2.elbowDown = ed; i2.elbowBack = eb;
+            GunOut o2 = GunArms(info.parents, info.bind, r.delta, r.pos, b, i2, k); r.Solve();
+            int f2 = r.Find("Bip01_R_Finger2");
+            RVec fd = Norm(Sub(r.pos[b.rHand], r.pos[b.rFore])), hv = Norm(Sub(r.pos[f2], r.pos[b.rHand]));
+            float ang = acosf(fminf(1, Dot(fd, hv))) * 180 / kPi;
+            Print("SWEEP %.0f %.0f %.0f  out %.1f down %.1f back %.1f : wrist %.0f deg, elbow %.0f %.0f %.0f, miss %.1f", gx, gy, gz, eo, ed, eb, ang, r.pos[b.rFore].x, r.pos[b.rFore].y, r.pos[b.rFore].z, o2.rightMiss);
+        }
+        kGunBase = keep;
+    }
+    g.out = GunArms(info.parents, info.bind, q.delta, q.pos, b, in, k);
+    q.Solve();
+    // checks
+    RVec spot = Add(q.pos[b.rHand], Mul(q.delta[b.rHand], in.spotInHand));
+    M3 mesh = MulM(q.delta[b.rHand], inHand);
+    float spotErr = Len(Sub(spot, g.out.spot)), barrelErr = acosf(fminf(1, Dot(mesh.c[0], g.out.fwd))) * 180 / kPi;
+    float leftErr = Len(Sub(q.pos[b.lHand], g.out.leftWrist));
+    float elbowR = q.pos[b.rArm].z - q.pos[b.rFore].z, elbowL = q.pos[b.lArm].z - q.pos[b.lFore].z;
+    // the wrist: the bend between forearm and hand, and the hand's twist about the forearm
+    Q rel = ToQ(MulM(T(q.delta[b.rFore]), q.delta[b.rHand]));
+    RVec foreAxis = Sub(info.bind[b.rHand], info.bind[b.rFore]);
+    Q tw = TwistAbout(rel, foreAxis);
+    float twist = 2 * acosf(fminf(1, fabsf(tw.w))) * 180 / kPi;
+    float bend = AngleDeg(FromQ(QMul(rel, QConj(tw))));
+    {
+        int f2 = q.Find("Bip01_R_Finger2");
+        RVec fd = Norm(Sub(q.pos[b.rHand], q.pos[b.rFore])), hdv = Norm(Sub(q.pos[f2], q.pos[b.rHand]));
+        Print("   forearm dir %.2f %.2f %.2f, hand dir %.2f %.2f %.2f, angle %.0f; elbow at %.0f %.0f %.0f, wrist %.0f %.0f %.0f", fd.x, fd.y, fd.z, hdv.x, hdv.y, hdv.z,
+              acosf(fminf(1, Dot(fd, hdv))) * 180 / kPi, q.pos[b.rFore].x, q.pos[b.rFore].y, q.pos[b.rFore].z, q.pos[b.rHand].x, q.pos[b.rHand].y, q.pos[b.rHand].z);
+    }
+    RVec face = Mul(q.delta[hd], RVec{ 1, 0, 0 }), chestF = Mul(q.delta[sp[1]], RVec{ 1, 0, 0 });
+    Print("GUN %s: face turned %.1f deg (+ = his right), down %.1f; chest turned %.1f", label, atan2f(face.y, face.x) * 180 / kPi, -asinf(face.z) * 180 / kPi, atan2f(chestF.y, chestF.x) * 180 / kPi);
+    Print("GUN %s: grip off %.2f uu, barrel off %.2f deg, left hand off %.2f (out of reach %.1f / %.1f), elbows %.0f / %.0f uu below the shoulders, right wrist bend %.0f deg twist %.0f deg",
+          label, spotErr, barrelErr, leftErr, g.out.rightMiss, g.out.leftMiss, elbowR, elbowL, bend, twist);
+    bool ok = spotErr < 0.5f && barrelErr < 0.5f && leftErr < 1.0f && elbowR > 0 && bend < 100 && twist < 100;   // a pistol grip held at the shoulder bends the wrist a lot
+    Print("GUN %s %s", label, ok ? "OK" : "FAIL");
+    return ok;
+}
+
 // ------------------------------------------------------------------------------------------------ drawing
 static uint16_t Half(float f) {
     uint32_t x; memcpy(&x, &f, 4);
@@ -200,6 +269,13 @@ int main(int argc, char** argv) {
     ok = IkTest(info) && ok;
     Rig straight(info); ok = PostureTest(info, straight) && ok;
     Rig aim(info); ok = SupportTest(info, aim) && ok;
+    GunPose gAim(info), gUp(info), gFire(info), gMag(info), gPouch(info), gPush(info);
+    ok = GunTest(info, gAim, kGunClipAim, 0, "aim") && ok;
+    ok = GunTest(info, gUp, kGunClipAim, 0, "aim 35 deg up", 35) && ok;
+    ok = GunTest(info, gFire, kGunClipFire, 0.04f, "fire kick") && ok;
+    ok = GunTest(info, gMag, kGunClipReload, 0.5f, "reload magazine out") && ok;
+    ok = GunTest(info, gPouch, kGunClipReload, 0.85f, "reload at the pouch") && ok;
+    ok = GunTest(info, gPush, kGunClipReload, 1.32f, "reload pushed in") && ok;
     Print("FAR MODEL: %s", JackHasFar() ? "yes" : "no");
 
     ID3D11Device* dev = nullptr; ID3D11DeviceContext* ctx = nullptr;
@@ -241,7 +317,7 @@ int main(int argc, char** argv) {
     for (const char* b : { "Bip01_R_Finger2", "Bip01_R_Finger3", "Bip01_R_Finger4" }) fist.Turn(b, { -1, 0, 0 }, 70);
     for (const char* b : { "Bip01_R_Finger21", "Bip01_R_Finger31", "Bip01_R_Finger41", "Bip01_R_Finger22", "Bip01_R_Finger32", "Bip01_R_Finger42" }) fist.Turn(b, { -1, 0, 0 }, 60);
     fist.Solve();
-    struct Shot { const char* name; const Rig* rig; Cam cam; bool farModel = false; bool fog = false; };
+    struct Shot { const char* name; const Rig* rig; Cam cam; bool farModel = false; bool fog = false; const GunOut* gun = nullptr; };
     float d = 330;
     auto around = [&](float deg, float dist, RVec look, float z) { float a = deg * kPi / 180; return Cam{ { look.x + cosf(a) * dist, look.y + sinf(a) * dist, z }, look, 40 }; };
     int hd = rest.Find("bip01_head"), hr = rest.Find("Bip01_R_Hand");
@@ -258,6 +334,15 @@ int main(int argc, char** argv) {
         { "fog_q34", &pose, around(-50, d, { 0, 0, -2 }, 10), false, true },
         { "posture_side", &straight, around(-90, d, { 0, 0, -2 }, -2) },
         { "aim_q34", &aim, around(-40, 260, { 10, 0, 30 }, 40) }, { "aim_side", &aim, around(-90, 260, { 10, 0, 30 }, 40) },
+        { "gun_aim_q34", &gAim.rig, around(-40, 230, { 10, 0, 35 }, 45), false, false, &gAim.out },
+        { "gun_aim_side", &gAim.rig, around(-90, 230, { 10, 0, 35 }, 45), false, false, &gAim.out },
+        { "gun_aim_front", &gAim.rig, around(15, 230, { 10, 0, 35 }, 45), false, false, &gAim.out },
+        { "gun_aim_back", &gAim.rig, around(160, 230, { 10, 0, 35 }, 50), false, false, &gAim.out },
+        { "gun_up_side", &gUp.rig, around(-90, 230, { 10, 0, 40 }, 45), false, false, &gUp.out },
+        { "gun_fire_side", &gFire.rig, around(-90, 230, { 10, 0, 35 }, 45), false, false, &gFire.out },
+        { "gun_reload_mag", &gMag.rig, around(-35, 230, { 10, 0, 30 }, 45), false, false, &gMag.out },
+        { "gun_reload_pouch", &gPouch.rig, around(-35, 230, { 10, 0, 25 }, 45), false, false, &gPouch.out },
+        { "gun_reload_push", &gPush.rig, around(-35, 230, { 10, 0, 30 }, 45), false, false, &gPush.out },
     };
     for (auto& s : shots) {
         JackView v; MakeView(s.cam, (float)W / H, v);
@@ -276,6 +361,30 @@ int main(int argc, char** argv) {
             rgb[(y * W + x) * 3 + k] = (unsigned char)(fminf(fmaxf(c, 0), 1) * 255 + 0.5f);
         }
         ctx->Unmap(st, 0);
+        if (s.gun) {   // a stick gun: barrel, stock, and the left hand's goal (drawn over the picture)
+            auto proj = [&](RVec p, float& x, float& y) {
+                float c[4]; for (int r = 0; r < 4; ++r) c[r] = v.vp[r][0] * p.x + v.vp[r][1] * p.y + v.vp[r][2] * p.z + v.vp[r][3];
+                x = (c[0] / c[3] + 1) * 0.5f * W; y = (1 - c[1] / c[3]) * 0.5f * H;
+            };
+            auto line = [&](RVec a, RVec b, unsigned char r, unsigned char gg, unsigned char bb) {
+                float x0, y0, x1, y1; proj(a, x0, y0); proj(b, x1, y1);
+                int n = (int)(fmaxf(fabsf(x1 - x0), fabsf(y1 - y0))) + 1;
+                for (int i = 0; i <= n; ++i) {
+                    float x = x0 + (x1 - x0) * i / n, y = y0 + (y1 - y0) * i / n;
+                    for (int dy = -2; dy <= 2; ++dy) for (int dx = -2; dx <= 2; ++dx) {
+                        int px = (int)x + dx, py = (int)y + dy;
+                        if (px < 0 || py < 0 || px >= W || py >= H) continue;
+                        unsigned char* o = &rgb[(py * W + px) * 3]; o[0] = r; o[1] = gg; o[2] = bb;
+                    }
+                }
+            };
+            const GunOut& g = *s.gun;
+            RVec top = Add(g.spot, Scale(g.up, 5));
+            line(g.spot, top, 255, 140, 0);                                                    // the grip
+            line(top, Add(top, Scale(g.fwd, 45)), 255, 140, 0);                                // the barrel
+            line(top, Add(Sub(top, Scale(g.fwd, 24)), Scale(g.up, -3)), 200, 90, 30);           // the stock
+            line(g.leftGoal, Add(g.leftGoal, { 0, 0, 0.5f }), 60, 220, 255);                    // left hand's goal
+        }
         WriteBmp(std::string(argv[3]) + s.name + ".bmp", W, H, rgb);
     }
     Print("VIEW OK: %d pictures", (int)shots.size());
