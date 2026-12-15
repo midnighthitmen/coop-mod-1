@@ -108,13 +108,14 @@ static float AngleDeg(const M3& m) { float c = (m.c[0].x + m.c[1].y + m.c[2].z -
 static bool PostureTest(const RModelInfo& info, Rig& q) {
     int sp[3] = { q.Find("Bip01_Spine"), q.Find("Bip01_Spine1"), q.Find("Bip01_Spine2") };
     int nk = q.Find("bip01_neck"), hd = q.Find("bip01_head"), ua = q.Find("Bip01_L_UpperArm"), th = q.Find("Bip01_L_Thigh");
-    RigPosture(info.parents, q.delta, sp, nk, hd, PitchRot({ 1, 0, 0 }, 4 * kPi / 180), PitchRot({ 1, 0, 0 }, 3 * kPi / 180));
+    int pin[2] = { q.Find("Bip01_L_Clavicle"), q.Find("Bip01_R_Clavicle") };
+    RigPosture(info.parents, q.delta, sp, pin, hd, PitchRot({ 1, 0, 0 }, 4 * kPi / 180), PitchRot({ 1, 0, 0 }, 3 * kPi / 180));
     q.Solve();
     float chest = AngleDeg(q.delta[sp[2]]), neck = AngleDeg(q.delta[nk]), arm = AngleDeg(q.delta[ua]), head = AngleDeg(q.delta[hd]);
     float leg = AngleDeg(q.delta[th]), back = info.bind[nk].x - q.pos[nk].x;
-    Print("POSTURE: chest %.2f deg (12), neck %.2f (0), arm %.2f (0), head %.2f (3), leg %.2f (0), neck moved back %.1f uu",
+    Print("POSTURE: chest %.2f deg (12), neck %.2f (12), arm %.2f (0), head %.2f (3), leg %.2f (0), neck moved back %.1f uu",
           chest, neck, arm, head, leg, back);
-    bool ok = fabsf(chest - 12) < 0.05f && neck < 0.05f && arm < 0.05f && fabsf(head - 3) < 0.05f && leg < 0.05f && back > 1;
+    bool ok = fabsf(chest - 12) < 0.05f && fabsf(neck - 12) < 0.05f && arm < 0.05f && fabsf(head - 3) < 0.05f && leg < 0.05f && back > 1;
     Print("POSTURE %s", ok ? "OK" : "FAIL");
     return ok;
 }
@@ -135,11 +136,20 @@ static bool SupportTest(const RModelInfo& info, Rig& q) {
     M3 l0 = q.delta[lfa];
     float miss = RigTwoBone(q.pos[lua], q.pos[lfa], q.pos[lh], goal, { 0, 0, -1 }, q.delta[lua], q.delta[lfa]);
     RigTurnBelow(info.parents, q.delta, lh, MulM(q.delta[lfa], T(l0)));
+    q.Solve();
+    RVec tip0 = Sub(q.pos[q.Find("Bip01_L_Finger21")], q.pos[q.Find("Bip01_L_Finger2")]);
+    RigCurl(info.parents, q.delta, lh, { q.Find("Bip01_L_Finger0") }, { 1, 0, 0 }, 50 * kPi / 180);
+    q.Solve();
+    RVec tip1 = Sub(q.pos[q.Find("Bip01_L_Finger21")], q.pos[q.Find("Bip01_L_Finger2")]);
+    // the palm faces the same way as the hand's own -Z in the A-pose; curled fingers must turn towards it
+    RVec palm = Mul(q.delta[lh], RVec{ 0, 0, -1 });
+    float towardPalm = Dot(Norm(tip1), palm) - Dot(Norm(tip0), palm);
+    Print("SUPPORT: fingers curled %.1f deg, %s the palm", acosf(fminf(1, Dot(Norm(tip0), Norm(tip1)))) * 180 / kPi, towardPalm > 0 ? "towards" : "AWAY FROM");
     float wrist = AngleDeg(MulM(T(q.delta[lfa]), q.delta[lh]));
     q.Solve();
     float err = Len(Sub(q.pos[lh], goal)), elbowDown = q.pos[lua].z - q.pos[lfa].z;
     Print("SUPPORT: left hand off by %.3f uu (out of reach %.2f), elbow %.1f uu below the shoulder, wrist bend %.1f deg (0)", err, miss, elbowDown, wrist);
-    bool ok = err < 0.5f && elbowDown > 0 && wrist < 0.05f;
+    bool ok = err < 0.5f && elbowDown > 0 && wrist < 0.05f && towardPalm > 0;
     Print("SUPPORT %s", ok ? "OK" : "FAIL");
     return ok;
 }

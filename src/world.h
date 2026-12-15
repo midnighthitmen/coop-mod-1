@@ -11,6 +11,8 @@ void WorldTick();                       // called often; does its own timing
 void WorldToggleEcho();                 // a fake "remote player" that copies you 1 s later, standing to your side
 void WorldTestGather();
 void WorldSetWalker(float speed, float startDeg = 0);
+void WorldSetWalkerStand(float dist, float azDeg, float turnDeg);   // dev: a standing test player dist units away,
+                                                                   // azDeg off my view; my view turns to him; he faces me + turnDeg
 void WorldSetWalkerWeapon(const char* mesh);   // dev: e.g. "Pistol"   // dev: fake player walking a circle (start angle: 180 = facing me)
 void WorldTestTravel(const char* url, bool asIfFromHost);       // a fake player circling you at this speed (0 = off)                 // act as a client that just got "gather here" from a host 6 m in front of you
 

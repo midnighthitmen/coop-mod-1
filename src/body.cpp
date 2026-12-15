@@ -18,6 +18,7 @@
 
 namespace {
 constexpr float kToRad = 6.2831853f / 65536.0f;
+constexpr float kDeg = 3.14159265f / 180.0f;   // degrees -> radians (kToRad is for the game's own angle units)
 template <class T> T Rd(void* obj, int off) { T v{}; if (obj && off > 0) EngineRead((uintptr_t)obj + off, &v, sizeof(T)); return v; }
 void* ActorClass() { static void* c = EngineFindClass("Engine", "Actor"); return c; }
 void* PCClass() { static void* c = EngineFindClass("Engine", "PlayerController"); return c; }
@@ -70,10 +71,13 @@ static bool s_devFeet = true;           // dev: !upperanim feet 0 = no pelvis sc
 // per spine bone (3 bones), the neck keeping its own direction so the arms still aim where the stand-in's do, and
 // a small head lift when nothing is aimed.            dev: !upperanim posture N, !upperanim headup N
 static float s_posture = 2.0f, s_headUp = 3.0f;
+static float s_maxLean = 10.0f;   // the chest never leans further forward than this (splicers stoop, worst when aiming)
+static float s_curl = 50.0f;   // left-hand fingers closing round the gun (degrees per joint)
 // The left hand on two-handed guns: where it holds the front of the gun, from the right wrist, in units along the
 // barrel / up / to his left.   dev: !upperanim support 0|1, !upperanim grip F U L
 static bool s_devSupport = true;
-static float s_grip[3] = { 22.0f, -2.0f, 3.0f };
+static float s_grip[3] = { 14.0f, 5.0f, 3.0f };
+static float s_gripPistol[3] = { -2.0f, -4.0f, 5.0f };   // the pistol: under and beside the right hand (dev: grippistol F U L)
 static float s_devFog = 1.0f;           // dev: !upperanim fog N (strength; 0 = no fog on our model)
 static void SetTiny(void* a, bool tiny) {
     static void* fn = ScriptFindFunction(EngineFindClass("Engine", "Actor"), "SetDrawScale");
@@ -192,7 +196,7 @@ static Tracked s_testBody;
 // their own pistol and wrench, made for their "Pistol" and "MeleePipe" spots; the other guns use the player's model
 // on the pistol spot (they all have a pistol grip). Only names from this list are ever looked up.
 struct WeaponLook { const char* cls; const char* model; bool skeletal; const char* socket; const char* fallback; int flip = 0; };   // flip: 1 = half turn about the spot's Y axis, 2 = about its Z axis
-static bool TwoHanded(const std::string& cls) { return cls != "Wrench" && cls != "Pistol" && !cls.empty(); }
+static bool TwoHanded(const std::string& cls) { return cls != "Wrench" && !cls.empty(); }   // the pistol too: left hand cupped under
 static const WeaponLook kLooks[] = {
     { "Wrench",          "WP_AI_Wrench.WP_AI_Wrench",                         false, "MeleePipe", "WP_Wrench.WP_WrenchMesh" },
     { "Pistol",          "WP_AI_Pistol.WP_AI_Pistol",                         false, "Pistol",    nullptr },
@@ -330,9 +334,16 @@ void BodyDevUpperAnim(const char* arg) {
     if (!strcmp(slot, "feet")) s_devFeet = atoi(name) != 0;
     if (!strcmp(slot, "posture")) s_posture = (float)atof(name);
     if (!strcmp(slot, "headup")) s_headUp = (float)atof(name);
+    if (!strcmp(slot, "maxlean")) s_maxLean = (float)atof(name);
+    if (!strcmp(slot, "curl")) s_curl = (float)atof(name);
     if (!strcmp(slot, "support")) s_devSupport = atoi(name) != 0;
     if (!strcmp(slot, "fog")) s_devFog = (float)atof(name);
     if (!strcmp(slot, "far")) RenderDevFar(atoi(name));
+    if (!strcmp(slot, "grippistol")) {
+        float f, up, l;
+        if (sscanf(arg, "%*s %f %f %f", &f, &up, &l) == 3) { s_gripPistol[0] = f; s_gripPistol[1] = up; s_gripPistol[2] = l; }
+        Log("Body: dev pistol left-hand grip %.1f along, %.1f up, %.1f left", s_gripPistol[0], s_gripPistol[1], s_gripPistol[2]);
+    }
     if (!strcmp(slot, "grip")) {
         float f, up, l;
         if (sscanf(arg, "%*s %f %f %f", &f, &up, &l) == 3) { s_grip[0] = f; s_grip[1] = up; s_grip[2] = l; }
@@ -490,7 +501,8 @@ static M3 Blend(const M3& a, const M3& b, float w) {   // a -> b
 // look-up/down angle each one takes: with a weapon the arms aim with the full angle (spine 30 %, 60 %, then 100 %
 // from the neck on); without one only the neck and head turn.
 struct BoneShares { bool ready = false; std::vector<bool> upper; std::vector<float> aim, look; int hand = -1, pelvis = -1, thigh[2] = { -1, -1 }, calf[2] = { -1, -1 }, foot[2] = { -1, -1 };
-                    int spine[3] = { -1, -1, -1 }, neck = -1, head = -1, lArm = -1, lFore = -1, lHand = -1; };
+                    int spine[3] = { -1, -1, -1 }, neck = -1, head = -1, lArm = -1, lFore = -1, lHand = -1, clav[2] = { -1, -1 };
+                    std::vector<int> lThumb; };
 static BoneShares s_shares;
 static void MakeShares() {
     if (s_shares.ready) return;
@@ -502,6 +514,8 @@ static void MakeShares() {
     s_shares.pelvis = find("Bip01_Pelvis");
     s_shares.spine[0] = find("Bip01_Spine"); s_shares.spine[1] = sp1; s_shares.spine[2] = sp2;
     s_shares.neck = neck; s_shares.head = head;
+    s_shares.clav[0] = find("Bip01_L_Clavicle"); s_shares.clav[1] = find("Bip01_R_Clavicle");
+    s_shares.lThumb = { find("Bip01_L_Finger0") };
     s_shares.lArm = find("Bip01_L_UpperArm"); s_shares.lFore = find("Bip01_L_Forearm"); s_shares.lHand = find("Bip01_L_Hand");
     const char* sides[2] = { "L", "R" };
     for (int k = 0; k < 2; ++k) {
@@ -602,9 +616,19 @@ static bool Pose(Tracked& t, RBody& out) {
     }
     // 1b. posture: each spine bone tips back a little in its own (rest) frame and its children follow; the neck keeps
     //     its direction (so the shoulders, arms and the look stay as aimed), the head lifts a little when not aiming
-    if (s_posture != 0 || s_headUp != 0)
-        RigPosture(s_model.parents, delta, s_shares.spine, s_shares.neck, s_shares.head, PitchRot(ra.c[0], s_posture * kToRad),
-                   PitchRot(ra.c[0], s_headUp * kToRad * (1 - u.weight)));
+    // how far the chest leans forward (spine bone -> neck, in the body's forward / up plane): straighten what is over
+    // the limit, spread over the 3 spine bones (at most 15 deg each)
+    float postureDeg = s_posture, leanDeg = 0;
+    int sp0 = s_shares.spine[0], nk = s_shares.neck;
+    if (sp0 >= 0 && nk >= 0) {
+        RVec v = Mul(delta[s_shares.spine[2] >= 0 ? s_shares.spine[2] : sp0], Mul(ra, Sub(s_model.bind[nk], s_model.bind[sp0])));
+        leanDeg = atan2f(Dot(v, ra.c[0]), v.z) / kDeg;
+        float need = (leanDeg - s_maxLean) / 3;
+        if (need > postureDeg) postureDeg = need > 15 ? 15 : need;
+    }
+    if (postureDeg != 0 || s_headUp != 0)
+        RigPosture(s_model.parents, delta, s_shares.spine, s_shares.clav, s_shares.head, PitchRot(ra.c[0], postureDeg * kDeg),
+                   PitchRot(ra.c[0], s_headUp * kDeg * (1 - u.weight)));
     // 2. the pelvis goes where the stand-in's is, its height above the floor scaled to our legs (the splicer's are
     //    longer); then the feet are put back on the stand-in's footprints by bending our knees (two-bone IK)
     int pel = s_shares.pelvis;
@@ -669,17 +693,25 @@ static bool Pose(Tracked& t, RBody& out) {
             for (int k = 0; k < 3; ++k) { if (k == bf) continue; float d = Dot(ax[k], upAim); if (bu < 0 || fabsf(d) > fabsf(du)) { du = d; bu = k; } }
             RVec up = du < 0 ? Scale(ax[bu], -1) : ax[bu];
             RVec left = Cross(fwd, up);
-            RVec goal = Add(pos[hi], Add(Scale(fwd, s_grip[0]), Add(Scale(up, s_grip[1]), Scale(left, s_grip[2]))));
+            const float* gp = t.held.mesh == "Pistol" ? s_gripPistol : s_grip;
+            RVec goal = Add(pos[hi], Add(Scale(fwd, gp[0]), Add(Scale(up, gp[1]), Scale(left, gp[2]))));
             RVec target = Add(pos[ha], Scale(Sub(goal, pos[ha]), w));
             M3 dU = delta[ua], dF = delta[fa];
             float miss = RigTwoBone(pos[ua], pos[fa], pos[ha], target, Scale(ra.c[2], -1), dU, dF);
             RigTurnBelow(s_model.parents, delta, ha, MulM(dF, T(delta[fa])));   // the hand keeps its angle to the forearm
             delta[ua] = dU; delta[fa] = dF;
+            // the fingers close round the gun (about the actor's forward axis in the rest frame: towards the palm)
+            RigCurl(s_model.parents, delta, ha, s_shares.lThumb, ra.c[0], s_curl * kDeg * w);
             RigPositions(s_model.parents, bindW, delta, pos);
             static DWORD lastLog = 0;
             if (s_devBoneLog && GetTickCount() - lastLog > 1000) {
                 lastLog = GetTickCount();
-                Log("Body: dev left hand on %s: weight %.2f, out of reach by %.1f, barrel axis %d up axis %d", t.held.mesh.c_str(), w, miss, bf, bu);
+                // in the body's frame (x forward, y right, z up, from the actor centre)
+                RigPositions(s_model.parents, bindW, delta, pos);
+                auto local = [&](RVec p) { return Mul(T(ra), Sub(p, loc)); };
+                RVec g = local(goal), r = local(pos[hi]), l = local(pos[ha]), f = Mul(T(ra), fwd);
+                Log("Body: dev left hand on %s: weight %.2f, out of reach by %.1f, barrel axis %d up axis %d; right wrist %.0f %.0f %.0f, goal %.0f %.0f %.0f, left wrist %.0f %.0f %.0f, barrel dir %.2f %.2f %.2f, lean %.0f deg straightened %.1f/bone",
+                    t.held.mesh.c_str(), w, miss, bf, bu, r.x, r.y, r.z, g.x, g.y, g.z, l.x, l.y, l.z, f.x, f.y, f.z, leanDeg, postureDeg);
             }
         }
     }

@@ -148,6 +148,60 @@ def point_attr(me, name, n=1):
     return v
 
 
+# Skin under the clothes is left out: animated, it pokes through the sweater (the shoulders, when the arms go up), and
+# nobody sees it. A body point is covered when a ray along its normal meets a garment within HIDE_RAY (or a garment is
+# within HIDE_NEAR of it); then the covered set is shrunk by HIDE_KEEP rings so the skin under cuffs and hems stays.
+from mathutils import Vector
+from mathutils.bvhtree import BVHTree
+HIDE_RAY, HIDE_NEAR, HIDE_KEEP = 0.05, 0.012, 3
+
+
+def cloth_tree():
+    verts, polys = [], []
+    for o in parts:
+        if kind_of(o) != "cloth":
+            continue
+        am = [m for m in o.modifiers if m.type == "ARMATURE"][0]
+        am.show_viewport = False
+        ev = o.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        me = ev.to_mesh()
+        base = len(verts)
+        verts += [o.matrix_world @ v.co for v in me.vertices]
+        polys += [[base + i for i in p.vertices] for p in me.polygons]
+        ev.to_mesh_clear()
+        am.show_viewport = True
+    return BVHTree.FromPolygons(verts, polys)
+
+
+CLOTH_TREE = cloth_tree()
+
+
+def covered_triangles(me, co, mw):
+    nv = len(me.vertices)
+    vn = np.zeros(nv * 3)
+    me.vertices.foreach_get("normal", vn)
+    vn = vn.reshape(-1, 3) @ np.linalg.inv(mw[:3, :3])
+    vn /= np.linalg.norm(vn, axis=1, keepdims=True) + 1e-12
+    cov = np.zeros(nv, bool)
+    for i in range(nv):
+        p = Vector(co[i])
+        hit = CLOTH_TREE.ray_cast(p, Vector(vn[i]), HIDE_RAY)
+        if hit[0] is not None or CLOTH_TREE.find_nearest(p, HIDE_NEAR)[0] is not None:
+            cov[i] = True
+    ev_ = np.zeros(len(me.edges) * 2, np.int64)
+    me.edges.foreach_get("vertices", ev_)
+    ev_ = ev_.reshape(-1, 2)
+    for _ in range(HIDE_KEEP):                       # a point stays covered only if all its neighbours are
+        bad = ~cov[ev_[:, 0]] | ~cov[ev_[:, 1]]
+        keep = cov.copy()
+        keep[ev_[bad, 0]] = False
+        keep[ev_[bad, 1]] = False
+        cov = keep
+    tv = np.zeros(len(me.polygons) * 3, np.int64)
+    me.polygons.foreach_get("vertices", tv)
+    return cov[tv.reshape(-1, 3)].all(1)
+
+
 V_P, V_N, V_T, V_UV, V_C, V_B, V_W, V_A = [], [], [], [], [], [], [], []
 SECTIONS = {(k, lod): [] for k in MAT for lod in (0, 1)}   # (kind, model) -> list of index arrays (global)
 nbase = 0
@@ -252,6 +306,11 @@ for o, LOD in [(o, 0) for o in parts] + [(o, 1) for o in parts if o.name in FAR_
     V_W.append(q[vi].astype(np.uint8))
     V_A.append(aux[c_])
     tri_idx = inv.reshape(-1, 3) + nbase
+    hidden = 0
+    if o.name == "jack_body":
+        hid = covered_triangles(me, co, mw)
+        hidden = int(hid.sum())
+        tri_idx = tri_idx[~hid]
     SECTIONS[(kind, LOD)].append(tri_idx[:, [0, 2, 1]])   # mirrored frame: reverse the winding
     report[o.name + ("@far" if LOD else "")] = {"kind": kind, "points": len(c_), "triangles": len(tri_idx)}
     nbase += len(c_)
@@ -260,8 +319,8 @@ for o, LOD in [(o, 0) for o in parts] + [(o, 1) for o in parts if o.name in FAR_
     if dec:
         o.modifiers.remove(dec)
     am.show_viewport = True
-    print("PART %-22s %-6s %s %6d points %6d triangles" % (o.name, kind, "far " if LOD else "near", len(c_),
-                                                           len(tri_idx)), flush=True)
+    print("PART %-22s %-6s %s %6d points %6d triangles%s" % (o.name, kind, "far " if LOD else "near", len(c_),
+          len(tri_idx), " (%d hidden under the clothes)" % hidden if hidden else ""), flush=True)
 
 NEAR_POINTS = sum(len(x) for x, (o, lod) in zip(V_P, [(o, 0) for o in parts] + [(o, 1) for o in parts
                                                                                      if o.name in FAR_KEEP]) if not lod)

@@ -197,6 +197,9 @@ void WorldWalkerAction(const char* what, int arg) {   // dev: make the walker sh
     else if (!strcmp(what, "pitch")) s_walkerPitch = (int)(arg * 65536.0f / 360.0f);
     Log("World: walker %s %d", what, arg);
 }
+static int s_standReq = 0; static float s_standD = 0, s_standAz = 0, s_standTurn = 0;
+static bool s_stand = false; static Vec3 s_standLoc; static float s_standFace = 0;
+void WorldSetWalkerStand(float d, float az, float turn) { s_standD = d; s_standAz = az; s_standTurn = turn; s_standReq = 1; s_walkerSpeed = 0; Log("World: standing test player %.0f units away, %.0f deg off my view", d, az); }
 void WorldSetWalkerWeapon(const char* mesh) { s_walkerWeapon = mesh; Log("World: walker holds '%s'", mesh); }
 
 // overlay snapshot
@@ -415,6 +418,24 @@ void WorldTick() {
     // ---- other players' bodies ----
     std::vector<RemotePlayer> remotes = SessionRemotes();
     if (s_echo && s_echoHave) remotes.push_back({ kEchoId, "Echo test", s_echoState, s_echoRecv });
+    if (s_standReq && pawn) {
+        s_standReq = 0;
+        float y = me.viewYaw * kUnrealToRad + s_standAz * kPi / 180.0f;
+        s_standLoc = { me.loc.x + cosf(y) * s_standD, me.loc.y + sinf(y) * s_standD, me.loc.z };
+        s_standFace = y + kPi + s_standTurn * kPi / 180.0f;
+        s_stand = s_standD > 0;
+        if (!s_stand) { auto it = s_ghosts.find(kWalkerId); if (it != s_ghosts.end()) { if (GhostAlive(it->second)) GhostDestroy(it->second.actor); s_ghosts.erase(it); } }
+        void* pc = LocalPlayerController();
+        static void* setRot = ScriptFindFunction(EngineFindClass("Engine", "Controller"), "ClientSetRotation");
+        if (pc && setRot) { ScriptParams p(setRot); p.set<Rot3>("NewRotation", Rot3{ 0, (int)(y / kUnrealToRad) & 0xFFFF, 0 }); ScriptCall(pc, setRot, p.data.data()); }
+    }
+    if (s_stand && s_walkerSpeed <= 0 && pawn) {
+        PlayerState w;
+        w.seq = s_seq; SetLevel(w.level, s_level.c_str()); w.flags = STATE_IN_LEVEL | STATE_HAS_CONTROL;
+        w.loc = s_standLoc; w.vel = { 0, 0, 0 };
+        w.viewYaw = (uint16_t)((int)(s_standFace / kUnrealToRad) & 0xFFFF);
+        remotes.push_back({ kWalkerId, "Walker test", w, now });
+    }
     if (s_walkerSpeed > 0 && pawn) {
         const float R = 150;
         if (!s_walkerCenterSet) {   // circle centred 4 m in front of me

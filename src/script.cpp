@@ -281,6 +281,7 @@ void DevCommandsPoll() {
         if (l.rfind(L"!upperanim ", 0) == 0) { std::string a(l.begin() + 11, l.end()); RunOnGameThread([a] { BodyDevUpperAnim(a.c_str()); }); continue; }
         if (l == L"!animlist") { RunOnGameThread([] { BodyDevAnimList(); }); continue; }
         if (l.rfind(L"!walkerweapon", 0) == 0) { std::string a(l.begin() + (l.size() > 14 ? 14 : l.size()), l.end()); RunOnGameThread([a] { WorldSetWalkerWeapon(a.c_str()); }); continue; }
+        if (l.rfind(L"!walkerstand ", 0) == 0) { float d = 0, az = 0, tu = 0; swscanf(l.c_str() + 13, L"%f %f %f", &d, &az, &tu); RunOnGameThread([d, az, tu] { WorldSetWalkerStand(d, az, tu); }); continue; }
         if (l.rfind(L"!walker ", 0) == 0) { float sp = 0, ang = 0; swscanf(l.c_str() + 8, L"%f %f", &sp, &ang); RunOnGameThread([sp, ang] { WorldSetWalker(sp, ang); }); continue; }
         if (l.rfind(L"!travel ", 0) == 0) { std::string u(l.begin() + 8, l.end()); RunOnGameThread([u] { WorldTestTravel(u.c_str(), true); }); continue; }
         if (l.rfind(L"!script ", 0) == 0) { std::string a(l.begin() + 8, l.end()); RunOnGameThread([a] { WorldTestScript(a.c_str()); }); continue; }

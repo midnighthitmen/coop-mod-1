@@ -56,3 +56,16 @@ automated checks; change one thing at a time; show the sheet before moving on.
    - *Still waiting on the in-game look:* grip numbers per gun, posture strength, fog colour scale, rest
      directions from coop/standin_rest.txt (tools/jack2/rest_compare.py).
 9. **In-game judging** - Jack next to a splicer in three lighting setups; fix; release.
+   - *Done 2026-12-14 (v0.16.0):* judged in 1-Medical with !walkerstand next to a splicer stand-in (warm doorway,
+     green light beam, dark corridor): lighting matches the room, depth/occlusion right, feet on the floor, far model
+     and walking fine. Fixed: posture/head-lift/finger-curl angles were in the game's angle units (kToRad) instead
+     of degrees, so they did nothing in game - now kDeg; splicers lean 47 deg forward when aiming -> the chest is
+     straightened to at most 10 deg (spread over the 3 spine bones; clavicles keep their world turn so the aim holds,
+     the neck follows the chest, the head keeps its look); skin under the clothes poked through the sweater at the
+     shoulders -> stage8.py leaves out body skin covered by a garment (ray along the normal within 5 cm, kept 3 rings
+     in from every garment edge: 26.7k triangles fewer); left-hand grip moved to 14 along / 5 up and the fingers
+     close round the gun; the pistol is held two-handed too (left hand cupped under the right). Splicer rest
+     skeleton (coop/standin_rest.txt) compared: the big differences are joint placement (hips, clavicles, neck
+     length), not limb directions, and world-delta copying already cancels them - no rest offsets needed.
+   - *Known:* the splicers' gun poses hold long guns far from the body, so the left hand reaches the gun under the
+     receiver rather than the tommy gun's front grip; Jack's own animations would fix that (not planned).

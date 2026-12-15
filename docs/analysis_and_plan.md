@@ -199,8 +199,10 @@ Little Sisters and scripted sequences will need one-by-one work.
   weapon). Weapon kept in the hand's own frame. Network (protocol 6): shot counter (clip losing rounds, or entering
   Hands state WeaponFiring for the wrench), cast counter (AbilityFiring), reloading flag (WeaponReloading).
   Dev: !walkerdo fire|cast|reload|pitch N, !upperanim idle|fire|reload|swing|cast|pause|show|log ..., !upperanim
-  feet 0|1, posture DEG (per spine bone, 2), headup DEG (3), support 0|1, grip ALONG UP LEFT (22 -2 3), fog N (1),
-  far -1|0|1 (auto / never / always the far model), GiveWeapon /
+  feet 0|1, posture DEG (per spine bone, 2), maxlean DEG (10), headup DEG (3), support 0|1, grip ALONG UP LEFT
+  (14 5 3), grippistol ALONG UP LEFT (-2 -4 5), curl DEG (50), fog N (1), far -1|0|1 (auto / never / always the far
+  model); !walkerstand DIST AZ TURN (a standing test Jack DIST units away, AZ deg off my view, my view turned to
+  him, facing me + TURN; with !upperanim show 1 a splicer stands beside him for comparison), GiveWeapon /
   GiveItem / LeftMousePressed / HandleReloadAndBioAmmo console commands for real-input tests.
   Feet fix: a player's centre is 68 above the floor (CollisionHeight) but the splicer skeleton hangs its toes ~82
   below its centre -> bodies sank ~14 units. Stand-ins are now raised by (rest-pose lowest bone - my half-height +

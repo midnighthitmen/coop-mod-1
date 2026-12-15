@@ -116,17 +116,38 @@ inline M3 PitchRot(RVec f, float a) {
     M3 m; m.c[0] = rot({ 1, 0, 0 }); m.c[1] = rot({ 0, 1, 0 }); m.c[2] = rot({ 0, 0, 1 }); return m;
 }
 
-// Posture layer: each of the 3 spine bones turns by `back` in its own rest frame (children follow); the neck keeps
-// its world turn (so shoulders, arms and the look stay as they were); the head gets `headLift` on top (world).
-inline void RigPosture(const std::vector<int>& parents, std::vector<M3>& delta, const int spine[3], int neck, int head,
+// Posture layer: each of the 3 spine bones turns by `back` in its own rest frame (children follow, the neck too); the
+// pinned bones (the clavicles) keep their world turn so the arms still aim where they did; the head keeps its world
+// turn (the look) with `headLift` on top.
+inline void RigPosture(const std::vector<int>& parents, std::vector<M3>& delta, const int spine[3], const int pin[2], int head,
                        const M3& back, const M3& headLift) {
     std::vector<M3> d0 = delta;
     for (int i = 0; i < (int)delta.size(); ++i) {
         int p = parents[i];
-        if (p < 0 || i == neck) continue;
+        if (p < 0 || i == pin[0] || i == pin[1]) continue;
         if (i == head) { delta[i] = MulM(headLift, d0[i]); continue; }
         M3 L = MulM(T(d0[p]), d0[i]);
         if (i == spine[0] || i == spine[1] || i == spine[2]) L = MulM(L, back);
+        delta[i] = MulM(delta[p], L);
+    }
+}
+
+// A turn about a (unit) axis, right-handed, in radians.
+inline M3 AxisAngle(RVec a, float rad) { float s = sinf(rad * 0.5f); return FromQ({ cosf(rad * 0.5f), a.x * s, a.y * s, a.z * s }); }
+
+// Curl the fingers below `hand` (local turns about `axis`, given in the rest frame) by `rad` per joint; bones listed in
+// `skip` (the thumb) stay as they are. Children follow.
+inline void RigCurl(const std::vector<int>& parents, std::vector<M3>& delta, int hand, const std::vector<int>& skip, RVec axis, float rad) {
+    if (hand < 0 || rad == 0) return;
+    std::vector<M3> d0 = delta; M3 A = AxisAngle(axis, rad);
+    for (int i = 0; i < (int)delta.size(); ++i) {
+        int p = parents[i];
+        if (p < 0 || i == hand) continue;
+        bool under = false, skipped = false;
+        for (int b = i; b >= 0; b = parents[b]) { if (b == hand) { under = true; break; } for (int k : skip) if (b == k) skipped = true; }
+        if (!under) continue;
+        M3 L = MulM(T(d0[p]), d0[i]);
+        if (!skipped) L = MulM(L, A);
         delta[i] = MulM(delta[p], L);
     }
 }
